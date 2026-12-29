@@ -117,8 +117,8 @@ class TestContabo(HostingTools, unittest.TestCase):
         self.api.records[1]["status"] = "installing"
         self.refused("busy", "busy")
         self.api.records[1]["status"] = "running"
-        self.api.images = [("Debian 12 (Bookworm)", "old"), ("Debian 13 (Trixie)", DEBIAN)]
-        self.ok("reinstall_ready", id="7")
+        self.api.images = [("Debian 12 (Bookworm)", "old"), ("Debian 13 (Trixie)", DEBIAN), ("Debian 14 (Docker)", "app")]
+        self.assertEqual(self.ok("reinstall_ready", id="7"), DEBIAN)
         self.assertEqual(self.api.changes(), [])
 
     def test_stopped_on_the_way(self):
