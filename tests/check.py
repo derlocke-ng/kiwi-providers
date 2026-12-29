@@ -66,7 +66,7 @@ def manifest(folder):
     path = folder / "provider.yaml"
     need(path.is_file(), "missing provider.yaml")
     d = read(path)
-    keys = set("name title version kind status sign_in fields can api".split())
+    keys = set("name title version kind status sign_in fields ids can api".split())
     need(set(d) == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
     need(d["name"] == folder.name, "name must match the folder")
     need(text(d["title"]), "missing title")
@@ -83,6 +83,10 @@ def manifest(folder):
         need(f["key"] not in seen, "duplicate sign-in field")
         seen.add(f["key"])
     need(isinstance(can, list) and all(text(g) and g in GROUPS for g in can) and len(set(can)) == len(can), "check can")
+    try:
+        need(text(d["ids"]) and re.compile(d["ids"]).groups == 0, "check ids")
+    except re.error:
+        need(False, "check ids")
     addresses = d["api"] if isinstance(d["api"], list) else [d["api"]]
     for address in addresses:
         need(text(address) and not re.search(r"\s", address), "check api")

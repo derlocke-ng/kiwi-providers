@@ -20,7 +20,7 @@ Rent the server at netcup first. The plug-in cannot create it. It uses the [Serv
 ## Write a provider
 
 1. Copy [`_template/`](_template/) to a new folder. Use the folder name as `name` in `provider.yaml`. Set the title, version and kind. Choose `hosting`, `storage` or `machines`.
-2. List the API addresses under `api`. Use `[]` for a local provider. Keep one field per line. Write lists on one line. Use JSON for field records and lists of URLs.
+2. Put a regular expression for the whole of a server ID under `ids`, so kiwi-server can tell an ID from a name or an address. List the API addresses under `api`. Use `[]` for a local provider. Keep one field per line. Write lists on one line. Use JSON for field records and lists of URLs.
 3. Start with `sign_in` and `account`. For `keys`, declare each field's `key`, `title`, `secret` and `help`. Read the values from `args`. For `code`, leave `fields` empty.
 4. Pick one group below. Write each method and test it against a local stand-in. Add the group to `can` when it works. Mark a program `status: untested` until it ran against the real service. Keep a proposal at `status: planned` with `can: []` and no program.
 5. Run the check and tests from this folder. They use Python 3.11 to 3.14 and the standard library.
@@ -60,6 +60,7 @@ Use named arguments. A server ID is text. For example, `{"do":"state","args":{"i
 - `find` and `server` return `id`, `name`, `addresses`, `state`, `arch`, `memory_mb`, `disks` and the original record in `raw`. Each disk has a `name`, a `size_gb` and a `key` that kiwi-server can compare before erasing it.
 - `power` waits for the requested state. `upload` reads the file in pieces and checks the SHA-256 of the bytes sent.
 - `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`. A value that the provider's API does not name is `null`. Never order something without a price before the person has seen it at the provider.
+- `rescue_on` returns `active` and `password`, which kiwi-server shows to the person once. Where the company gives none, `password` is `null` and `note` says how to log in.
 - `create` names the ID of the new server in its first progress line where the provider gives it before the server runs. Treat the order as billable even if a later check fails. Success requires a running server with an IP address. A private IP counts. This check does not test reachability.
 
 The five rental plug-ins remember names in the private token. They send a token update before placing an order or accepting an existing match. Save it immediately, even on failure, and serialize calls using the latest token. Keep the token out of logs. A definite refusal of the order itself or a successful `delete` releases the name. A complete HTTP 4xx response to the order counts as a refusal except for 408, 409, 425 and 429. EC2 also requires a readable error code and treats throttling and idempotency errors as uncertain. A failure during a later check keeps the name reserved.

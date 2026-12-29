@@ -5,6 +5,7 @@ kind: hosting
 status: untested
 sign_in: code
 fields: []
+ids: "[1-9][0-9]*"
 can: [servers, disks, power, media, snapshots, rescue]
 # SCP gives us the signed address for a single PUT when we ask to upload an ISO.
 api: https://www.servercontrolpanel.de

@@ -86,6 +86,9 @@ def retry_delay(headers, attempt):
     return 2 ** attempt
 
 
+RESCUE_LOGIN = "Log in with the SSH key this instance has at Contabo."
+
+
 def sentence(raw, private):
     """The company's own sentence about a refusal, as " It said: …": message, text or a list. Nothing where it could hold a login."""
     try:
@@ -359,13 +362,15 @@ class Contabo:
 
     def rescue_on(self, id):
         server = self._get(id)
+        entered = {"active": True, "password": None, "note": RESCUE_LOGIN}
         if server["status"] == "rescue":
-            return
+            return entered
         if self._state(server) not in ("on", "off"):
             raise Error("busy", "The instance is busy.")
         keys = server.get("sshKeys")
         self._action(id, "rescue", {"sshKeys": keys} if keys else {})
         self._await_state(id, "rescue")
+        return entered
 
     def rescue_off(self, id):
         if self.state(id) == "rescue":
