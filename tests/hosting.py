@@ -80,6 +80,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if api.states:
                 api.records[1]["status"] = api.states.pop(0)
             return self.send(200, api.detail(api.records[1]))
+        if method == "GET" and path.startswith(api.collection + "/"):
+            for record in api.records:
+                if path == "%s/%s" % (api.collection, record.get("id", record.get("instanceId"))):
+                    if api.new_states:
+                        record["status"] = api.new_states.pop(0)
+                    return self.send(200, api.detail(record))
         return self.send(*api.reply(method, path, body, params))
 
     do_GET = do_POST = do_DELETE = serve
@@ -93,8 +99,10 @@ class API:
     delete_answer = None
     lose = stuck = failed = redirect_login = False
     tasks = None
+    reset = 1  # the wait after a 429 whose RateLimit-Reset is nine seconds away
 
     def __init__(self):
+        self.new_states = []
         self.single = self.collection + "/7"
         self.calls, self.states, self.commands, self.failures = [], [], [], {}
         self.records = [self.record(6, "plum"), self.record(7, "pear")]
@@ -264,9 +272,10 @@ class Hosting:
             self.error(kind, "account")
             self.assertEqual(len(api.calls), 3)
         with mock.patch.object(time, "sleep") as sleep, mock.patch.object(time, "time", return_value=100):
-            for headers, seconds in [({"Retry-After": "7"}, 7), ({"RateLimit-Reset": "109"}, 9),
-                                     ({"Retry-After": email.utils.formatdate(105, usegmt=True)}, 5)]:
-                api.fail("GET", api.collection, 429, **headers)
+            for code, headers, seconds in [(429, {"Retry-After": "7"}, 7), (429, {"RateLimit-Reset": "109"}, api.reset),
+                                           (503, {"RateLimit-Reset": "109"}, 1),
+                                           (429, {"Retry-After": email.utils.formatdate(105, usegmt=True)}, 5)]:
+                api.fail("GET", api.collection, code, **headers)
                 self.client(self.token, self.url).account()
                 sleep.assert_called_with(seconds)
         api.fail("GET", api.collection, 429, **{"Retry-After": "999999"})
@@ -371,6 +380,21 @@ class Hosting:
         self.assertEqual(self.ok("create", **CREATE), {"id": "9", "name": CREATE["name"]})
         self.assertEqual(self.ok("delete", id="7"), api.delete_answer)
         self.assertEqual(api.changes(), [("POST", api.collection, api.create_body), api.deletion])
+
+    def test_create_names_the_id_and_waits_until_the_server_runs(self):
+        api, p = self.api, self.provider
+        api.new_states = [api.intermediate if api.intermediate != "migrating" else "initializing", api.running]
+        with mock.patch.object(p, "send") as said, mock.patch.object(time, "sleep"):
+            self.assertEqual(self.client(self.token, self.url).create(**CREATE)["id"], "9")
+        self.assertIn(" 9 ", said.call_args_list[0].kwargs["say"])
+        self.assertFalse(api.new_states)
+        self.assertEqual(api.paths()[-1], ("GET", api.collection + "/9"))
+        # The answer to an order that was lost: the server is found, and waited for as well.
+        api.new_states = [api.intermediate if api.intermediate != "migrating" else "initializing", api.running]
+        with mock.patch.object(p, "send"), mock.patch.object(time, "sleep"):
+            self.assertEqual(self.client(self.token, self.url).create(**CREATE)["id"], "9")
+        self.assertFalse(api.new_states)
+        self.assertEqual(len(api.changes()), 1)
 
     def test_failed_lookup_or_write_never_replayed(self):
         api = self.api

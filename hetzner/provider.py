@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Hetzner Cloud hosting provider. One question per process."""
 import contextlib
+import decimal
 import email.utils
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -45,7 +47,16 @@ def timeout(*_):
     raise TimeoutError()
 
 
+def same_address(value):
+    """One spelling for one address. Anything else stays as it is."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return value
+
+
 def retry_delay(headers, attempt):
+    # RateLimit-Reset names the time when the whole hourly quota is back. One request is back after a second.
     value = headers.get("Retry-After")
     if value is not None:
         if value.isascii() and value.isdigit():
@@ -54,9 +65,6 @@ def retry_delay(headers, attempt):
             return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError):
             pass
-    reset = headers.get("RateLimit-Reset", "")
-    if reset.isascii() and reset.isdigit():
-        return max(0, int(reset) - time.time())
     return 2 ** attempt
 
 
@@ -180,7 +188,12 @@ class Hetzner:
     def _describe(self, record):
         sid = number(record["id"])
         net = record["public_net"]
-        ips = [(net.get(family) or {}).get("ip") for family in ("ipv4", "ipv6")]
+        ips = [(net.get("ipv4") or {}).get("ip")]
+        network = (net.get("ipv6") or {}).get("ip")
+        if network:
+            # The record holds the server's /64, not an address. Hetzner's images take the first one in it.
+            network = ipaddress.IPv6Interface(network)
+            ips.append(str(network.network.network_address + 1 if network.network.prefixlen < 128 else network.ip))
         for network in record.get("private_net", []):
             ips.append(network.get("ip"))
             ips.extend(network.get("alias_ips") or [])
@@ -207,6 +220,7 @@ class Hetzner:
         if re.fullmatch(r"[0-9]+", str(word)):
             return self.server(number(word))
         matches = []
+        word = same_address(word)
         for record in self._list(COLLECTION):
             row = self._describe(record)
             if word and (word in row["addresses"] or word == record["name"]):
@@ -234,6 +248,10 @@ class Hetzner:
                 self._pause(POLL_SECONDS)
         if action["status"] != "success":
             raise Error("refused", "The Hetzner action failed.")
+
+    def _await_ready(self, id):
+        while self.state(id) in ("initializing", "starting"):
+            self._pause(POLL_SECONDS)
 
     def _action(self, id, action, body=None):
         reply = self._api("POST", "/servers/" + id + "/actions/" + action, body)
@@ -317,7 +335,9 @@ class Hetzner:
         return {"active": True, "password": result.get("root_password")}
 
     def rescue_off(self, id):
-        self._action(id, "disable_rescue")
+        # The first boot into the rescue system disarms it.
+        if self._get(id)["rescue_enabled"]:
+            self._action(id, "disable_rescue")
 
     def snapshots(self, id):
         result = []
@@ -365,10 +385,16 @@ class Hetzner:
         self._api("DELETE", "/images/" + number(image["id"]))
 
     def offers(self):
+        # A new server gets an IPv4 address, which Hetzner bills separately. The price here has both.
+        ipv4 = {p["location"]: decimal.Decimal(p["price_monthly"]["gross"])
+                for kind in self._api("GET", "/pricing")["pricing"]["primary_ips"] if kind["type"] == "ipv4" for p in kind["prices"]}
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         result = []
         for plan in self._list("/server_types"):
-            places = [loc["name"] for loc in plan["locations"] if loc["available"]]
-            prices = {p["location"]: p["price_monthly"]["gross"] for p in plan["prices"] if p["location"] in places}
+            places = [loc["name"] for loc in plan["locations"]
+                      if loc["available"] and (loc.get("deprecation") or {}).get("unavailable_after", "9") > now]
+            prices = {p["location"]: str(decimal.Decimal(p["price_monthly"]["gross"]) + ipv4[p["location"]])
+                      for p in plan["prices"] if p["location"] in places and p["location"] in ipv4}
             if places:
                 result.append({"id": plan["name"], "title": plan["description"], "price": prices,
                                "memory_mb": int(plan["memory"] * 1024), "disk_gb": plan["disk"],
@@ -378,6 +404,7 @@ class Hetzner:
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24.04"):
         found = self._existing(name)
         if found:
+            self._await_ready(found["id"])
             return found
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
@@ -387,9 +414,13 @@ class Hetzner:
         if ssh_key:
             body["ssh_keys"] = [str(ssh_key)]
         reply = self._api("POST", COLLECTION, body)
-        if reply.get("action"):
-            self._wait(reply["action"])
-        return {"id": number(reply["server"]["id"]), "name": reply["server"]["name"]}
+        sid = number(reply["server"]["id"])
+        send(say="Server %s is ordered. Waiting until it runs." % sid)
+        # The power-on that follows the creation is an action of its own.
+        for action in [reply["action"], *(reply.get("next_actions") or [])]:
+            self._wait(action)
+        self._await_ready(sid)
+        return {"id": sid, "name": reply["server"]["name"]}
 
     def delete(self, id):
         reply = self._api("DELETE", "/servers/" + id)

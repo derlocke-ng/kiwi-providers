@@ -17,6 +17,12 @@ import xml.etree.ElementTree as ET
 
 TIMEOUT = 900
 GRACE = 120
+VISIBLE = 60
+# Codes that ask for patience, from the EC2 list of error codes. STS and EC2 use different words for too many requests.
+THROTTLED = ("RequestLimitExceeded", "Throttling", "ThrottlingException")
+BUSY = THROTTLED + ("IncorrectInstanceState", "IncorrectState", "VolumeInUse", "InvalidSnapshot.InUse", "PendingSnapshotLimitExceeded",
+                    "ConcurrentSnapshotLimitExceeded", "SnapshotCreationPerVolumeRateExceeded")
+ENDED = ("shutting-down", "terminated")
 INSTANCE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 AMI = re.compile(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 # The intersection of the regional EC2 and STS endpoint lists in provider.yaml.
@@ -30,9 +36,10 @@ us-gov-east-1 us-gov-west-1 us-west-1 us-west-2
 
 
 class Error(Exception):
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, code=""):
         super().__init__(message)
         self.kind = kind
+        self.code = code  # AWS's own word for it. It never goes into the message.
 
 
 def send(**line):
@@ -117,8 +124,7 @@ def error_kind(status, code):
         return "sign-in"
     if status == 404 or code.endswith(".NotFound"):
         return "not-found"
-    if status in (409, 429) or code in ("IncorrectInstanceState", "IncorrectState", "RequestLimitExceeded",
-                                       "Throttling", "VolumeInUse", "SnapshotInUse"):
+    if status in (409, 429) or code in BUSY:
         return "busy"
     return "away" if status >= 500 or status == 408 else "refused"
 
@@ -214,7 +220,7 @@ class EC2:
         with contextlib.closing(conn):
             conn.request("POST", "/", body, headers)
             with conn.getresponse() as r:
-                return r.status, r.getheader("Retry-After"), r.read() if r.status < 500 and r.status != 429 else b""
+                return r.status, r.getheader("Retry-After"), r.read() if r.status == 200 else r.read(65536)
 
     def _query(self, action, **params):
         identity = action == "GetCallerIdentity"
@@ -223,18 +229,18 @@ class EC2:
         read = identity or action.startswith("Describe")
         for attempt in range(4):
             status, wait, data = self._post("sts" if identity else "ec2", body)
-            if read and (status == 429 or 500 <= status < 600) and attempt < 3:
+            code = ""
+            if status != 200:
+                with contextlib.suppress(Error):
+                    code = parse(data).findtext(".//Error/Code") or ""
+            if read and (status == 429 or 500 <= status < 600 or code in THROTTLED) and attempt < 3:
                 self._pause(delay(wait, attempt))
                 continue
             if status != 200:
-                code = ""
-                if data:
-                    with contextlib.suppress(Error):
-                        code = parse(data).findtext(".//Error/Code") or ""
                 kind = error_kind(status, code)
                 if identity and status == 403:
                     kind = "sign-in"
-                raise Error(kind, "AWS declined the request (HTTP %d)." % status)
+                raise Error(kind, "AWS declined the request (HTTP %d)." % status, code)
             root = parse(data)
             if root.tag != action + "Response":
                 raise Error("away", "Unexpected AWS response.")
@@ -274,7 +280,33 @@ class EC2:
         return items[0]
 
     def _live(self):
-        return [i for i in self._instances() if state_of(i) != "terminated"]
+        return [i for i in self._instances() if state_of(i) not in ENDED]
+
+    def _shown(self, ask):
+        """EC2 can leave out a new resource, or deny it, for a while after it made it."""
+        until = time.monotonic() + VISIBLE
+        while True:
+            rows = []
+            try:
+                rows = ask()
+            except Error as e:
+                if e.kind != "not-found":
+                    raise
+            if rows or time.monotonic() >= until:
+                return rows
+            self._pause()
+
+    def _await_running(self, id):
+        while True:
+            rows = self._shown(lambda: self._instances(**{"InstanceId.1": id}))
+            if not rows:
+                raise Error("away", "Instance %s is ordered but EC2 does not show it yet." % id)
+            state = state_of(rows[0])
+            if state == "on":
+                return
+            if state != "pending":
+                raise Error("refused", "Instance %s ended before it ran. See the reason in the EC2 console." % id)
+            self._pause()
 
     def servers(self):
         rows = []
@@ -373,6 +405,10 @@ class EC2:
         for item in self._list("DescribeInstanceTypes", "instanceTypeSet"):
             typ = required(item, "instanceType")
             supported = [a.text for a in item.findall("processorInfo/supportedArchitectures/item")]
+            uses = [u.text for u in item.findall("supportedUsageClasses/item")]
+            # A Mac needs a Dedicated Host, and some types are sold in Capacity Blocks only.
+            if uses and "on-demand" not in uses or supported and all(a.endswith("_mac") for a in supported):
+                continue
             if image_arch and image_arch not in supported:
                 continue
             cpu = image_arch or next((a for a in supported if arch(a)), None)
@@ -384,7 +420,8 @@ class EC2:
         if (not isinstance(name, str) or not name.strip() or place != self.region
                 or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+", offer)):
             raise Error("refused", "Supply a name, instance type and the signed-in region.")
-        matches = [i for i in self._live() if tag(i, "Name") == name]
+        known = self._instances()
+        matches = [i for i in known if tag(i, "Name") == name and state_of(i) not in ENDED]
         if len(matches) > 1:
             raise Error("refused", "Multiple EC2 instances have that name.")
         if matches:
@@ -392,15 +429,32 @@ class EC2:
         if not self.image:
             raise Error("refused", "Select an AMI when signing in before creating an instance.")
         # Regional idempotency even while the Name tag is not yet visible to DescribeInstances.
-        token = hashlib.sha256(("kiwi/" + self.region + "/" + name).encode()).hexdigest()
         params = tags("instance", [("Name", name)])
         if user_data:
             params["UserData"] = base64.b64encode(user_data.encode()).decode()
         if ssh_key:
             params["KeyName"] = ssh_key
-        result = self._query("RunInstances", ClientToken=token, MinCount=1, MaxCount=1,
-                             ImageId=self.image, InstanceType=offer, **params)
-        return {"id": instance_id(required(result, "instancesSet/item/instanceId"))}
+        params.update(MinCount=1, MaxCount=1, ImageId=self.image, InstanceType=offer)
+        ended = {i.findtext("clientToken") for i in known if state_of(i) in ENDED}
+        for turn in range(100):
+            # A token whose instance has ended is used up. The next one is just as predictable, so a retry finds its own order.
+            token = hashlib.sha256("/".join(["kiwi", self.region, name, *([str(turn)] if turn else [])]).encode()).hexdigest()
+            if token in ended:
+                continue
+            try:
+                result = self._query("RunInstances", ClientToken=token, **params)
+            except Error as e:
+                if e.code == "IdempotentInstanceTerminated":
+                    continue
+                if e.code == "IdempotentParameterMismatch":
+                    raise Error("refused", "This name was ordered before with other settings. Look at EC2 or choose another name.")
+                raise
+            if result.findtext("instancesSet/item/instanceState/name") not in ENDED:
+                sid = instance_id(required(result, "instancesSet/item/instanceId"))
+                send(say="Instance %s is ordered. Waiting until it runs." % sid)
+                self._await_running(sid)
+                return {"id": sid}
+        raise Error("refused", "Choose another name.")
 
     def delete(self, id):
         result = self._query("TerminateInstances", **{"InstanceId.1": instance_id(id)})
@@ -447,7 +501,7 @@ class EC2:
         sid = required(created, "snapshotId")
         send(say="Waiting for the EBS snapshot.")
         while True:
-            rows = self._list("DescribeSnapshots", "snapshotSet", **{"SnapshotId.1": sid, "Owner.1": "self"})
+            rows = self._shown(lambda: self._list("DescribeSnapshots", "snapshotSet", **{"SnapshotId.1": sid, "Owner.1": "self"}))
             if len(rows) != 1 or rows[0].findtext("snapshotId") != sid:
                 raise Error("away", "EC2 did not confirm the new snapshot.")
             status = required(rows[0], "status")
@@ -475,12 +529,13 @@ class EC2:
         task = required(response, "replaceRootVolumeTask/replaceRootVolumeTaskId")
         send(say="Waiting for the EC2 root volume replacement.")
         while True:
-            rows = self._list("DescribeReplaceRootVolumeTasks", "replaceRootVolumeTaskSet",
-                              **{"ReplaceRootVolumeTaskId.1": task})
+            rows = self._shown(lambda: self._list("DescribeReplaceRootVolumeTasks", "replaceRootVolumeTaskSet",
+                                                  **{"ReplaceRootVolumeTaskId.1": task}))
             if len(rows) != 1 or rows[0].findtext("replaceRootVolumeTaskId") != task:
                 raise Error("away", "EC2 did not return the root volume task.")
             state = required(rows[0], "taskState")
             if state == "succeeded":
+                send(say="The old root volume %s stays and costs money until you delete it." % root_volume(item))
                 return
             if state not in ("pending", "in-progress"):
                 raise Error("refused", "EC2 failed to replace the root volume.")

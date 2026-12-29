@@ -53,7 +53,11 @@ class IonosHandler(Handler):
                 return self.reply(200, {"metadata": {"status": state, "message": ECHO}})
             if path == "/templates":
                 return self.reply(200, {"items": [{"id": TEMPLATE, "properties": {"name": "Small", "cores": 1,
-                                             "ram": 1024, "storageSize": 40, "category": "example"}}]})
+                                             "ram": 1024, "storageSize": 40, "category": "example"}},
+                                                  {"id": NEW, "properties": {"name": "GPU", "cores": 8, "ram": 1024,
+                                                   "storageSize": 40, "category": "example", "gpus": [{"count": 1}]}}]})
+            if path.endswith("/nics") and path not in s.pages:
+                return self.reply(200, {"items": []})
             if path in s.pages:
                 rows = s.pages[path]
                 offset = int(q.get("offset", 0))
@@ -71,9 +75,13 @@ class IonosHandler(Handler):
             if s.lost:
                 return
             return self.reply(202, created, Location=s.location)
-        if op in (("POST", PATH + "/start"), ("POST", PATH + "/stop")):
+        cube = s.record["properties"].get("type") == "CUBE"
+        states = {"/resume": "RUNNING", "/suspend": "SUSPENDED"} if cube else {"/start": "RUNNING", "/stop": "SHUTOFF"}
+        if self.command == "POST" and path.removeprefix(PATH) in states:
+            if self.headers.get("Content-Type"):
+                return self.reply(415)
             if not s.states:
-                s.record["properties"]["vmState"] = "RUNNING" if path.endswith("start") else "SHUTOFF"
+                s.record["properties"]["vmState"] = states[path.removeprefix(PATH)]
         elif op not in (("PATCH", PATH), ("DELETE", PATH)):
             return self.reply(404)
         self.reply(202, Location=s.location)
@@ -86,6 +94,7 @@ class TestIonos(Cloud, unittest.TestCase):
     inventory, rent, create = ("GET", SERVERS), ("POST", SERVERS), CREATE
     sid, bad_ids = SID, (SERVER, "dc/" + SERVER, DC + "/id", SID.replace("a", "g"))
     groups = {"servers", "power", "create"}
+    before_delete = 2
 
     def setUp(self):
         super().setUp()
@@ -95,7 +104,10 @@ class TestIonos(Cloud, unittest.TestCase):
                    SERVERS: [server(OTHER, "first"), s.record],
                    PATH + "/volumes": [{"id": VOLUME, "properties": {"name": "system", "size": 20}},
                                        {"id": OTHER, "properties": {"name": "data", "size": 40}}],
-                   PATH + "/cdroms": [{"id": TEMPLATE}]}
+                   PATH + "/cdroms": [{"id": TEMPLATE}],
+                   # The address is the example of NicProperties.ips in the API description.
+                   PATH + "/nics": [{"id": NEW, "properties": {"ips": None}},
+                                    {"id": OTHER, "properties": {"ips": ["10.160.12.12", "2001:db8::7"]}}]}
         s.tasks, s.states, s.lost = [], [], False
         s.location = self.url + BASE + STATUS
 
@@ -113,19 +125,23 @@ class TestIonos(Cloud, unittest.TestCase):
     def test_pages_ids_find_disks_and_state(self):
         rows = self.ok("servers")
         self.assertEqual([r["id"] for r in rows], [OTHER + "/" + SERVER, DC + "/" + OTHER, SID])
-        self.assertEqual(rows[-1], {"id": SID, "name": "fruit", "address": "", "label": "fruit · " + SID})
+        self.assertEqual(rows[-1], {"id": SID, "name": "fruit", "address": "10.160.12.12", "label": "fruit · 10.160.12.12"})
+        self.assertEqual((rows[1]["address"], rows[1]["label"]), ("", "first · " + DC + "/" + OTHER))
         server = self.ok("server", id=SID)
-        self.assertEqual(server, {"id": SID, "name": "fruit", "state": "on", "addresses": [], "memory_mb": 2048,
+        self.assertEqual(server, {"id": SID, "name": "fruit", "state": "on", "addresses": ["10.160.12.12", "2001:db8::7"], "memory_mb": 2048,
                                   "arch": "AMD64", "raw": self.api.record,
                                   "disks": [{"name": "system", "size_gb": 20, "key": VOLUME},
                                             {"name": "data", "size_gb": 40, "key": OTHER}]})
-        for word in ("fruit", "fruit.internal", SID):
+        for word in ("fruit", "fruit.internal", SID, "10.160.12.12", "2001:DB8:0::7"):
             self.assertEqual(self.ok("find", word=word), server)
+        self.api.record["properties"]["name"] = "web/1"
+        self.assertEqual(self.ok("find", word="web/1")["id"], SID)
+        self.api.record["properties"]["name"] = "fruit"
         self.api.pages[PATH + "/volumes"][0]["id"] = NEW
         self.assertEqual(self.ok("server", id=SID)["disks"][0]["key"], NEW)
         self.api.pages[SERVERS][0]["properties"]["name"] = "fruit"
         self.error("not-found", "find", word="fruit")
-        for state, wanted in (("SHUTOFF", "off"), ("SHUTDOWN", "SHUTDOWN"), ("PAUSED", "PAUSED")):
+        for state, wanted in (("SHUTOFF", "off"), ("SUSPENDED", "off"), ("SHUTDOWN", "SHUTDOWN"), ("PAUSED", "PAUSED")):
             self.api.record["properties"]["vmState"] = state
             self.assertEqual(self.ok("state", id=SID), wanted)
 
@@ -143,6 +159,15 @@ class TestIonos(Cloud, unittest.TestCase):
         s.record["metadata"]["state"] = "BUSY"
         self.error("busy", "power", id=SID, on=False)
         self.assertEqual(s.calls[-1][1], PATH)
+
+    def test_a_cube_is_suspended_and_resumed(self):
+        s = self.api
+        s.record["properties"]["type"] = "CUBE"
+        self.ok("power", id=SID, on=False)
+        self.assertEqual(s.record["properties"]["vmState"], "SUSPENDED")
+        self.assertEqual(self.ok("state", id=SID), "off")
+        self.ok("power", id=SID, on=True)
+        self.assertEqual([c[1] for c in s.calls if c[0] == "POST"], [PATH + "/suspend", PATH + "/resume"])
 
     def test_task_failure_timeout_and_location_validation(self):
         s = self.api
@@ -184,10 +209,28 @@ class TestIonos(Cloud, unittest.TestCase):
         for arg in ("user_data", "ssh_key"):
             self.error("refused", "create", **dict(CREATE, **{arg: SECRET}))
         self.assertEqual(self.ok("create", **CREATE), {"id": DC + "/" + NEW})
-        self.assertEqual(self.api.calls[-2:], [("POST", SERVERS, {}, {"properties": {"name": "new", "templateUuid": TEMPLATE}}),
-                                              ("GET", STATUS, {}, None)])
+        # The volume is the one in the example at docs.ionos.com/cloud/compute-services/cubes/api-how-tos/create-an-instance.
+        order = lambda **volume: {"properties": {"name": "new", "templateUuid": TEMPLATE, "type": "CUBE"},
+                                  "entities": {"volumes": {"items": [{"properties": dict(volume, name="new", type="DAS")}]}}}
+        self.assertEqual(self.api.calls[-2:], [("POST", SERVERS, {}, order(licenceType="LINUX")), ("GET", STATUS, {}, None)])
+        self.api.pages[SERVERS].pop()
+        self.ok("create", **dict(CREATE, image=OTHER, ssh_key="ssh-ed25519 AAAA", user_data="#cloud-config\n"))
+        self.assertEqual(self.api.calls[-2][3], order(image=OTHER, sshKeys=["ssh-ed25519 AAAA"], userData="I2Nsb3VkLWNvbmZpZwo="))
+
+    def test_delete_names_the_volumes_that_stay(self):
+        self.api.pages[PATH + "/volumes"][0]["properties"]["type"] = "DAS"
         self.ok("delete", id=SID)
         self.assertEqual(self.api.calls[-2:], [("DELETE", PATH, {"deleteVolumes": "false"}, None), ("GET", STATUS, {}, None)])
+        self.assertIn(OTHER, self.progress[-1]["say"])
+        self.assertNotIn(VOLUME, self.progress[-1]["say"])
+
+    def test_a_found_order_is_waited_for(self):
+        s = self.api
+        s.record["properties"]["name"], s.record["metadata"]["state"] = "new", "BUSY"
+        with mock.patch.object(time, "sleep", side_effect=lambda _: s.record["metadata"].update(state="AVAILABLE")) as pause:
+            self.assertEqual(self.client(self.login, self.url).create(**CREATE), {"id": SID})
+        pause.assert_called_once()
+        self.assertEqual({c[0] for c in s.calls}, {"GET"})
 
     def test_lost_create_answer_and_duplicate_name(self):
         s = self.api

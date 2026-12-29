@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from contabo import provider
 from tests.hosting import API, Hosting, IP, V6, CREATE, FORM, AUTH
@@ -22,7 +23,9 @@ class ContaboAPI(API):
     delete_answer = {"cancelDate": "2027-01-31"}
     snapshot_calls = [("POST", SNAPS, {"name": "copy", "description": "save"}),
                       ("POST", SNAPS + "/snap-7/rollback", {}), ("DELETE", SNAPS + "/snap-7", None)]
-    offers = [{"id": "small", "title": "Small", "price": 4.99, "memory_mb": 2048, "disk_gb": 40,
+    offers = [{"id": pid, "title": title, "price": None, "memory_mb": None, "disk_gb": disk, "arch": None,
+               "places": provider.REGIONS} for pid, title, disk in provider.PRODUCTS] + [
+              {"id": "small", "title": "Small", "price": 4.99, "memory_mb": 2048, "disk_gb": 40,
                "arch": None, "places": ["EU"]}]
 
     def record(self, sid, name):
@@ -82,7 +85,10 @@ class TestContabo(Hosting, unittest.TestCase):
     def test_empty_account_and_existing_instance_catalogue(self):
         self.api.records.clear()
         self.assertEqual(self.ok("account"), {"name": FORM["username"]})
-        self.assertEqual(self.ok("offers"), [])
+        # Somebody without an instance can still order: the products of the API description.
+        rows = self.ok("offers")
+        self.assertEqual(rows[0], {"id": "V153", "title": "Cloud VPS 4", "price": None, "memory_mb": None, "disk_gb": 100,
+                                   "arch": None, "places": provider.REGIONS})
         self.assertTrue(all(path == INSTANCES for _, path in self.api.paths()))
 
     def test_find_provider_name_and_extra_address(self):
@@ -97,6 +103,72 @@ class TestContabo(Hosting, unittest.TestCase):
         self.assertFalse(self.ok("rescue", id="7")["active"])
         self.assertEqual(self.api.changes(), [("POST", ACTION + "rescue", {"sshKeys": [123]}),
                                               ("POST", ACTION + "restart", None)])
+
+    def test_price_without_the_discount_of_a_change(self):
+        # Fields and amounts from the example at GET .../products/available (api-v1.yaml).
+        product = {"productId": "V153", "name": "VPS M", "ramSizeGb": 8, "diskSizeGb": 200, "vsPrice": 4.99, "vsOriginalPrice": 6.5}
+        reply = self.api.reply
+        for relocate, places in ((False, provider.REGIONS), (True, provider.REGIONS[1:])):
+            answer = 200, {"data": [dict(product, locationChangeRequired=relocate)]}
+            with mock.patch.object(self.api, "reply", side_effect=lambda m, path, *a: answer if path.endswith("/available") else reply(m, path, *a)):
+                row = self.ok("offers")[0]
+            self.assertEqual((row["id"], row["price"], row["memory_mb"], row["disk_gb"], row["places"]), ("V153", 6.5, 8192, 100, places))
+
+    def test_cancelled_instance_is_no_answer_to_an_order(self):
+        # cancelDate as in the example of the instance record (api-v1.yaml).
+        self.api.records.append(dict(self.api.record(8, CREATE["name"]), cancelDate="2021-06-03"))
+        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
+        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
+        self.assertEqual(len(self.api.changes()), 1)
+
+    def test_order_that_needs_a_person(self):
+        self.api.new_states = ["pending_payment"]
+        self.error("busy", "create", **CREATE)
+        self.assertIn("9", self.lines[-1]["error"]["text"])
+
+    def test_missing_addresses(self):
+        self.api.records[1].update(ipConfig=None, additionalIps=[{"v4": None}], displayName=None)
+        self.assertEqual(self.ok("server", id="7")["addresses"], [])
+        self.error("not-found", "find", word="nobody")
+
+    def test_token_is_renewed_before_it_ends(self):
+        client = self.client(self.token, self.url)
+        with mock.patch.object(client, "_request", return_value=(200, {}, b'{"access_token": "abc", "expires_in": 300}')) as asked, \
+                mock.patch.object(provider, "time") as clock:
+            clock.monotonic.return_value = 0
+            client._token()
+            clock.monotonic.return_value = 269
+            client._token()
+            self.assertEqual(asked.call_count, 1)
+            clock.monotonic.return_value = 270
+            client._token()
+            self.assertEqual(asked.call_count, 2)
+
+    def test_snapshot_names_and_no_empty_description(self):
+        for name in ("a" * 31, "copy_1", "caf\u00e9"):
+            self.error("refused", "snapshot", id="7", name=name)
+        self.assertFalse(self.api.changes())
+        self.ok("snapshot", id="7", name="Snapshot-Server")
+        self.assertEqual(self.api.changes(), [("POST", SNAPS, {"name": "Snapshot-Server"})])
+
+    def test_rollback_never_takes_newer_snapshots_along(self):
+        rows = [{"instanceId": 7, "snapshotId": "snap%d" % i, "name": name, "createdDate": date} for i, name, date in
+                ((1628603855, "Snapshot-Server", "2021-06-02T12:32:03.363Z"), (1628603856, "later", "2021-06-03T12:32:03.363Z"))]
+        reply = self.api.reply
+        answer = lambda m, path, body, params: (200, self.api.page(rows, params, "data")) if (m, path) == ("GET", SNAPS) else (
+            (200, {}) if path.endswith("/rollback") else reply(m, path, body, params))
+        with mock.patch.object(self.api, "reply", side_effect=answer):
+            self.error("refused", "revert", id="7", name="Snapshot-Server")
+            self.assertFalse(self.api.changes())
+            self.ok("revert", id="7", name="later")
+        self.assertEqual(self.api.changes(), [("POST", SNAPS + "/snap1628603856/rollback", {})])
+
+    def test_power_on_in_the_rescue_system(self):
+        # kiwi-server powers off, asks for the rescue system and powers on.
+        self.api.records[1]["status"] = "stopped"
+        self.ok("rescue_on", id="7")
+        self.ok("power", id="7", on=True)
+        self.assertEqual(self.api.commands, ["rescue"])
 
     def test_requires_existing_ssh_key_id(self):
         self.error("refused", "create", **dict(CREATE, ssh_key="ssh-rsa public key"))

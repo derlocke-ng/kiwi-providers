@@ -22,6 +22,18 @@ TASK_TIMEOUT = 900
 GRACE_SECONDS = 60
 POLL_SECONDS = 2
 
+# The table at "Create a new instance" in the API description. It names neither price nor memory.
+PRODUCTS = [
+    ("V153", "Cloud VPS 4", 100), ("V154", "Cloud VPS 6", 200), ("V155", "Cloud VPS 8", 300), ("V156", "Cloud VPS 12", 400),
+    ("V157", "Cloud VPS 16", 500), ("V158", "Cloud VPS 18", 600), ("V159", "Cloud VPS Plus 4", 150),
+    ("V160", "Cloud VPS Plus 6", 300), ("V161", "Cloud VPS Plus 8", 450), ("V162", "Cloud VPS Plus 12", 600),
+    ("V163", "Cloud VPS Plus 16", 750), ("V164", "Cloud VPS Plus 18", 900), ("V93", "VPS 10 Storage", 300),
+    ("V96", "VPS 20 Storage", 400), ("V99", "VPS 30 Storage", 1000), ("V102", "VPS 40 Storage", 1200),
+    ("V105", "VPS 50 Storage", 1400), ("V8", "VDS S", 180), ("V9", "VDS M", 240), ("V10", "VDS L", 360),
+    ("V11", "VDS XL", 480), ("V16", "VDS XXL", 720),
+]
+REGIONS = ["EU", "US-central", "US-east", "US-west", "SIN", "UK", "AUS", "JPN", "IND"]
+
 
 class Error(Exception):
     def __init__(self, kind, message):
@@ -58,9 +70,6 @@ def retry_delay(headers, attempt):
             return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError):
             pass
-    reset = headers.get("RateLimit-Reset", "")
-    if reset.isascii() and reset.isdigit():
-        return max(0, int(reset) - time.time())
     return 2 ** attempt
 
 
@@ -141,7 +150,7 @@ class Contabo:
                 raise Error("sign-in", "Provide all four Contabo API credentials.")
 
     def _token(self):
-        if self.access is None:
+        if self.access is None or time.monotonic() >= self.renew:
             self._check_login()
             fields = {k: self.credentials[k] for k in FIELDS}
             data = urllib.parse.urlencode(dict(fields, grant_type="password")).encode()
@@ -150,10 +159,14 @@ class Contabo:
             if status != 200:
                 kind = "away" if status >= 500 else "busy" if status == 429 else "sign-in"
                 raise Error(kind, "Contabo could not issue an access token.")
-            value = json.loads(raw).get("access_token")
+            reply = json.loads(raw)
+            value = reply.get("access_token")
             if not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value):
                 raise Error("sign-in", "No usable access token from Contabo.")
             self.access = value
+            # Ask for the next one shortly before this one ends. Without a lifetime it is used to the end.
+            life = reply.get("expires_in")
+            self.renew = time.monotonic() + max(1, life - 30) if type(life) is int else self.deadline
         return self.access
 
     def sign_in(self, client_id=None, client_secret=None, username=None, password=None):
@@ -197,8 +210,9 @@ class Contabo:
 
     def _describe(self, record):
         sid = number(record["instanceId"])
-        ips = [(record["ipConfig"].get(family) or {}).get("ip") for family in ("v4", "v6")]
-        ips.extend(item["v4"]["ip"] for item in record.get("additionalIps", []))
+        # An instance that is still being set up may have no address yet.
+        ips = [((record.get("ipConfig") or {}).get(family) or {}).get("ip") for family in ("v4", "v6")]
+        ips.extend((item.get("v4") or {}).get("ip") for item in record.get("additionalIps") or [])
         size = record["diskMb"] / 1024
         return {"id": sid, "name": record.get("displayName") or record["name"], "addresses": [ip for ip in ips if ip],
                 "state": self._state(record), "arch": None, "memory_mb": record["ramMb"],
@@ -231,13 +245,23 @@ class Contabo:
         if not isinstance(name, str) or not name.strip() or name.strip() != name:
             raise Error("refused", "Give a server name without surrounding spaces.")
         # Finish the entire lookup before sending a single billable request.
+        # A cancelled instance stays in the list until its last day. It is no answer to a new order.
         matches = [number(record["instanceId"]) for record in self._list(COLLECTION)
-                   if name in (record["name"], record["displayName"])]
+                   if name in (record["name"], record.get("displayName")) and not record.get("cancelDate")]
         if matches:
             return {"id": unique(matches), "name": name}
 
     def state(self, id):
         return self._state(self._get(id))
+
+    def _await_ready(self, id):
+        while True:
+            state = self.state(id)
+            if state in ("on", "off"):
+                return
+            if state not in ("provisioning", "installing", "uninstalled", "unknown"):
+                raise Error("busy", "Instance %s is ordered but does not run. Look at it in Contabo's Customer Control Panel." % id)
+            self._pause(POLL_SECONDS)
 
     def _action(self, id, action, body=None):
         path = COLLECTION + "/" + id + "/actions/" + action
@@ -265,7 +289,8 @@ class Contabo:
             raise Error("refused", "Say whether to power the server on or off.")
         wanted = "on" if on else "off"
         state = self.state(id)
-        if state == wanted:
+        # A server in the rescue system runs.
+        if state == wanted or state == "rescue" and on:
             return
         if state not in ("on", "off") and not (state == "rescue" and not on):
             raise Error("busy", "The server is not ready to change power.")
@@ -325,11 +350,15 @@ class Contabo:
         problems = self.snapshot_problems(id, online)
         if problems:
             raise Error("busy", problems[0])
-        body = {"name": name, "description": description}
+        if not re.fullmatch(r"[a-zA-Z0-9 -]{1,30}", name) or len(description) > 255:
+            raise Error("refused", "Contabo takes up to 30 letters, digits, spaces and dashes as a name and 255 characters as a description.")
+        body = {"name": name}
+        if description:
+            body["description"] = description
         self._api("POST", COLLECTION + "/" + id + "/snapshots", body)
 
-    def _snapshot_path(self, id, name):
-        key = self._snapshot(id, name)["snapshotId"]
+    def _snapshot_path(self, id, snapshot):
+        key = snapshot["snapshotId"]
         if key in (self.access, self.credentials["client_secret"], self.credentials["password"]):
             raise Error("refused", "Invalid snapshot identifier.")
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
@@ -337,32 +366,38 @@ class Contabo:
         return COLLECTION + "/" + id + "/snapshots/" + key
 
     def revert(self, id, name):
-        self._api("POST", self._snapshot_path(id, name) + "/rollback", {})
+        rows = self.snapshots(id)
+        snapshot = unique([s for s in rows if s["name"] == name])
+        # Contabo deletes every newer snapshot with a rollback. Nobody has agreed to that yet.
+        if any(s["creationTime"] > snapshot["creationTime"] for s in rows):
+            raise Error("refused", "Contabo would delete the newer snapshots of this instance. Delete them first.")
+        self._api("POST", self._snapshot_path(id, snapshot) + "/rollback", {})
 
     def delete_snapshot(self, id, name):
-        self._api("DELETE", self._snapshot_path(id, name))
+        self._api("DELETE", self._snapshot_path(id, self._snapshot(id, name)))
 
     def offers(self):
-        # This catalogue is relative to an existing instance. Do not infer new regions.
-        result = {}
+        result = {pid: {"id": pid, "title": title, "price": None, "memory_mb": None, "disk_gb": disk, "arch": None,
+                        "places": list(REGIONS)} for pid, title, disk in PRODUCTS}
+        # Memory and price come only with the products that an existing instance could change to.
         for record in self._list(COLLECTION):
             path = COLLECTION + "/" + number(record["instanceId"]) + "/products/available"
             for product in self._api("GET", path)["data"]:
+                pid, region = product["productId"], record["region"]
+                row = result.setdefault(pid, {"id": pid, "title": product.get("frontendName") or product["name"],
+                                              "disk_gb": product["diskSizeGb"], "arch": None, "places": []})
+                # vsPrice can hold a discount for this one change. A new order pays the full price.
+                row.update(price=product.get("vsOriginalPrice") or product["vsPrice"], memory_mb=int(product["ramSizeGb"] * 1024))
                 if product.get("locationChangeRequired"):
-                    continue
-                pid = product["productId"]
-                row = result.setdefault(pid, {
-                    "id": pid, "title": product.get("frontendName") or product["name"], "price": product["vsPrice"],
-                    "memory_mb": int(product["ramSizeGb"] * 1024), "disk_gb": product["diskSizeGb"],
-                    "arch": None, "places": [],
-                })
-                if record["region"] not in row["places"]:
-                    row["places"].append(record["region"])
-        return list(result.values())
+                    row["places"] = [place for place in row["places"] if place != region]
+                elif region not in row["places"]:
+                    row["places"].append(region)
+        return [row for row in result.values() if row["places"]]
 
     def create(self, name, offer, place, user_data="", ssh_key="", image=None):
         found = self._existing(name)
         if found:
+            self._await_ready(found["id"])
             return found
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
@@ -374,7 +409,10 @@ class Contabo:
         if ssh_key:
             body["sshKeys"] = [int(number(ssh_key))]
         server = unique(self._api("POST", COLLECTION, body)["data"])
-        return {"id": number(server["instanceId"]), "name": name}
+        sid = number(server["instanceId"])
+        send(say="Instance %s is ordered. Waiting until it runs." % sid)
+        self._await_ready(sid)
+        return {"id": sid, "name": name}
 
     def delete(self, id):
         reply = self._api("POST", COLLECTION + "/" + id + "/cancel", {})

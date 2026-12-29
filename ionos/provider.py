@@ -4,6 +4,7 @@ import base64
 import contextlib
 import email.utils
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -49,6 +50,14 @@ def uuid(value):
     return value.lower()
 
 
+def same_address(value):
+    """One spelling for one address. Anything else stays as it is."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return value
+
+
 def server_path(id):
     dc, sep, server = id.partition("/")
     if not sep:
@@ -58,7 +67,8 @@ def server_path(id):
 
 def state_of(record):
     state = record["properties"]["vmState"]
-    return {"RUNNING": "on", "SHUTOFF": "off"}.get(state, state)
+    # A Cube is suspended, every other server is shut off.
+    return {"RUNNING": "on", "SHUTOFF": "off", "SUSPENDED": "off"}.get(state, state)
 
 
 def architecture(family):
@@ -110,9 +120,10 @@ class Ionos:
         else:
             conn = http.client.HTTPConnection(u.hostname, u.port, timeout=seconds)
         headers = {"Authorization": self.auth, "Accept": "application/json"}
-        if method != "GET":
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode() if body is not None else None
         with contextlib.closing(conn):
             conn.request(method, "/cloudapi/v6" + path, data, headers)
             with conn.getresponse() as r:
@@ -200,9 +211,17 @@ class Ionos:
             for record in self._items("/datacenters/%s/servers" % place):
                 yield place + "/" + uuid(record["id"]), record["properties"]
 
+    def _addresses(self, id):
+        """The addresses are on the network cards, not in the server's record."""
+        return [ip for nic in self._items(server_path(id) + "/nics") for ip in nic["properties"].get("ips") or []]
+
     def servers(self):
-        return [{"id": sid, "name": p.get("name") or sid, "address": "",
-                 "label": " · ".join(filter(None, (p.get("name"), sid)))} for sid, p in self._records()]
+        rows = []
+        for sid, p in self._records():
+            address = next(iter(self._addresses(sid)), "")
+            rows.append({"id": sid, "name": p.get("name") or sid, "address": address,
+                         "label": " · ".join(filter(None, (p.get("name"), address or sid)))})
+        return rows
 
     def _record(self, id):
         path = server_path(id)
@@ -216,13 +235,15 @@ class Ionos:
         p = record["properties"]
         disks = [{"key": uuid(v["id"]), "name": v["properties"].get("name") or v["id"],
                   "size_gb": v["properties"]["size"]} for v in self._items(server_path(id) + "/volumes")]
-        return {"id": id.lower(), "name": p.get("name") or id, "addresses": [], "state": state_of(record),
+        return {"id": id.lower(), "name": p.get("name") or id, "addresses": self._addresses(id), "state": state_of(record),
                 "memory_mb": p.get("ram"), "arch": architecture(p.get("cpuFamily")), "disks": disks, "raw": record}
 
     def find(self, word):
-        if "/" in word:
+        if re.fullmatch(UUID.pattern + "/" + UUID.pattern, word):
             return self.server(word)
-        matches = [sid for sid, p in self._records() if word and word in (p.get("name"), p.get("hostname"))]
+        word = same_address(word)
+        matches = [sid for sid, p in self._records() if word and (
+            word in (p.get("name"), p.get("hostname")) or word in map(same_address, self._addresses(sid)))]
         if len(matches) != 1:
             raise Error("not-found", "No unique IONOS server matched.")
         return self.server(matches[0])
@@ -239,13 +260,16 @@ class Ionos:
     def power(self, id, on):
         if not isinstance(on, bool):
             raise Error("refused", "Specify true or false for power.")
-        current = state_of(self._available(id))
+        record = self._available(id)
+        current = state_of(record)
         wanted = "on" if on else "off"
         if current == wanted:
             return
         if current not in ("on", "off"):
             raise Error("busy", "The server is between power states.")
-        self._call("POST", server_path(id) + ("/start" if on else "/stop"))
+        # start and stop refuse a Cube, suspend and resume refuse every other server.
+        actions = ("resume", "suspend") if record["properties"].get("type") == "CUBE" else ("start", "stop")
+        self._call("POST", server_path(id) + "/" + actions[not on])
         while True:
             state = self.state(id)
             if state == wanted:
@@ -273,26 +297,45 @@ class Ionos:
         rows = []
         for template in self._call("GET", "/templates?depth=1")["items"]:
             p = template["properties"]
+            if p.get("gpus"):
+                continue  # These make GPU servers. create orders a Cube.
             rows.append({"id": uuid(template["id"]), "title": p["name"], "memory_mb": p["ram"],
                          "disk_gb": p["storageSize"], "price": None, "arch": None, "places": places})
         return rows
 
-    def create(self, name, offer, place, user_data="", ssh_key=""):
+    def create(self, name, offer, place, user_data="", ssh_key="", image=""):
         dc, template = uuid(place), uuid(offer)
-        if not isinstance(name, str) or not name.strip() or user_data or ssh_key:
-            raise Error("refused", "Supply a name. Template creation cannot set user data or SSH keys.")
+        if not isinstance(name, str) or not name.strip():
+            raise Error("refused", "Supply a name.")
+        if (user_data or ssh_key) and not image:
+            raise Error("refused", "User data and an SSH key need the ID of a public Linux image.")
+        # A Cube comes with its own disk, which has to be in the same request. The template sets the size.
+        volume = {"name": name, "type": "DAS"}
+        volume.update({"image": uuid(image)} if image else {"licenceType": "LINUX"})
+        if ssh_key:
+            volume["sshKeys"] = [ssh_key]
+        if user_data:
+            volume["userData"] = base64.b64encode(user_data.encode()).decode()
         path = "/datacenters/%s/servers" % dc
         matches = [r for r in self._items(path) if r["properties"].get("name") == name]
         if len(matches) > 1:
             raise Error("refused", "Multiple servers have that name in this datacenter.")
         if matches:
             record = matches[0]
+            # An order whose answer was lost may still be under way.
+            while record.get("metadata", {}).get("state") == "BUSY":
+                self._pause()
+                record = self._record(dc + "/" + uuid(record["id"]))
         else:
-            record = self._call("POST", path, {"properties": {"name": name, "templateUuid": template}})
+            record = self._call("POST", path, {"properties": {"name": name, "templateUuid": template, "type": "CUBE"},
+                                               "entities": {"volumes": {"items": [{"properties": volume}]}}})
         return {"id": dc + "/" + uuid(record["id"])}
 
     def delete(self, id):
+        left = [uuid(v["id"]) for v in self._items(server_path(id) + "/volumes") if v["properties"].get("type") != "DAS"]
         self._call("DELETE", server_path(id) + "?deleteVolumes=false")
+        if left:
+            send(say="These volumes stay at IONOS and cost money until you delete them: %s." % ", ".join(left))
 
 
 def main():

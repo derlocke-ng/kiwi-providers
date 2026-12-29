@@ -27,7 +27,7 @@ class HetznerAPI(API):
     deletion = ("DELETE", SERVER, None)
     snapshot_calls = [("POST", ACTION + "create_image", {"type": "snapshot", "description": "copy\nsave"}),
                       ("POST", ACTION + "rebuild", {"image": "77"}), ("DELETE", "/v1/images/77", None)]
-    offers = [{"id": "small", "title": "Small", "price": {"EU": "5"}, "places": ["EU"], "memory_mb": 2048,
+    offers = [{"id": "small", "title": "Small", "price": {"EU": "6.1900"}, "places": ["EU"], "memory_mb": 2048,
                "disk_gb": 40, "arch": "AMD64"}]
     pending = False
 
@@ -49,6 +49,10 @@ class HetznerAPI(API):
 
     def reply(self, method, path, body, params):
         if method == "GET":
+            if path == "/v1/pricing":
+                # The amounts are the example's at GET /pricing (cloud.spec.json, pricing.primary_ips).
+                return 200, {"pricing": {"currency": "EUR", "primary_ips": [{"type": "ipv4", "prices": [
+                    {"location": "EU", "price_monthly": {"net": "1.0000", "gross": "1.1900"}}]}]}}
             if path == self.tasks:
                 status = "running" if self.pending else "error" if self.failed else "success"
                 return 200, {"action": {"id": 88, "status": status, "error": {"message": ECHO}}}
@@ -117,6 +121,48 @@ class TestHetzner(Hosting, unittest.TestCase):
         server = self.ok("find", word="10.0.1.7")
         self.assertEqual((server["arch"], server["disks"][0]["size_gb"]), ("ARM64", 48))
         self.error("busy", "power", id="7", on=False)
+        self.assertFalse(self.api.changes())
+
+    def test_answer_of_the_documentation_to_a_creation(self):
+        # From the example for 201 at POST /servers in https://docs.hetzner.cloud/cloud.spec.json, without the prices.
+        server = {"id": 42, "name": "my-server", "status": "initializing", "created": "2016-01-30T23:50:00Z",
+                  "public_net": {"ipv4": {"ip": "1.2.3.4", "blocked": False, "dns_ptr": "server01.example.com"},
+                                 "ipv6": {"ip": "2001:db8::/64", "blocked": False,
+                                          "dns_ptr": [{"ip": "2001:db8::1", "dns_ptr": "server.example.com"}]}},
+                  "private_net": [{"network": 4711, "ip": "10.0.0.2", "alias_ips": [], "mac_address": "86:00:ff:2a:7d:e1"}],
+                  "server_type": {"id": 1, "name": "cpx22", "memory": 4, "disk": 80, "architecture": "x86"},
+                  "rescue_enabled": False, "locked": False, "primary_disk_size": 50}
+        reply = {"server": server, "action": {"id": 1, "command": "create_server", "status": "running"},
+                 "next_actions": [{"id": 13, "command": "start_server", "status": "running"}], "root_password": "rescue-password"}
+        asked = []
+
+        def api(method, path, body=None, **query):
+            asked.append((method, path))
+            if path.startswith("/actions/"):
+                return {"action": {"id": int(path.removeprefix("/actions/")), "status": "success"}}
+            return reply if method == "POST" else {"server": dict(server, status="running")}
+
+        client = self.client(self.token, self.url)
+        with mock.patch.object(client, "_existing", return_value=None), mock.patch.object(client, "_api", side_effect=api), \
+                mock.patch.object(provider, "send") as said:
+            self.assertEqual(client.create("my-server", "cpx22", "nbg1"), {"id": "42", "name": "my-server"})
+        self.assertEqual(asked, [("POST", "/servers"), ("GET", "/actions/1"), ("GET", "/actions/13"), ("GET", "/servers/42")])
+        self.assertNotIn("rescue-password", str(said.call_args_list))
+        self.assertEqual(client._describe(server)["addresses"], ["1.2.3.4", "2001:db8::1", "10.0.0.2"])
+
+    def test_ipv6_network_is_found_by_its_first_address(self):
+        self.api.records[1]["public_net"]["ipv6"]["ip"] = "2001:db8:1::/64"
+        self.assertEqual(self.ok("find", word="2001:DB8:1:0::1")["id"], "7")
+
+    def test_offers_leave_out_what_is_gone(self):
+        # The second location of the example at GET /server_types: a deprecation whose last day has passed.
+        gone = {"announced": "2018-02-28T00:00:00Z", "unavailable_after": "2018-05-31T00:00:00Z"}
+        plan = dict(PLAN, locations=[{"name": "EU", "available": True, "deprecation": gone, "recommended": False}])
+        with mock.patch.dict(PLAN, plan):
+            self.assertEqual(self.ok("offers"), [])
+
+    def test_rescue_that_was_booted_is_not_disarmed_again(self):
+        self.ok("rescue_off", id="7")
         self.assertFalse(self.api.changes())
 
     def test_action_timeout_and_delete_wait(self):

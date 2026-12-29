@@ -115,10 +115,12 @@ class AwsHandler(Handler):
                 s.record["instanceState"]["name"] = state
             return answer(instancesSet=[dict(instanceId=params["InstanceId.1"], currentState=dict(name=s.change or state))])
         if action == "RunInstances":
-            if params["ClientToken"] not in s.rented:
-                s.rented.add(params["ClientToken"])
-                if not s.hidden:
-                    s.instances.append(instance(NEW, params["TagSpecification.1.Tag.1.Value"]))
+            token = params["ClientToken"]
+            if token in s.refused:
+                return self.reply(400, xml("Response", {"Errors": {"Error": {"Code": s.refused[token], "Message": ECHO}}}))
+            s.rented.add(token)
+            if not s.hidden and NEW not in [i["instanceId"] for i in s.instances]:
+                s.instances.append(dict(instance(NEW, params["TagSpecification.1.Tag.1.Value"]), clientToken=token))
             if s.lost:
                 return
             return answer(instancesSet=[dict(instanceId=NEW)])
@@ -176,7 +178,7 @@ class TestAWS(Cloud, unittest.TestCase):
         s.session, s.error, s.bad, s.change = SESSION, None, None, None
         s.tasks, s.states, s.snap_states = [], [], []
         s.snaps = [snapshot(OTHER, "before", "snap-ffffaaaa")]
-        s.rented, s.lost, s.hidden = set(), False, False
+        s.rented, s.lost, s.hidden, s.refused = set(), False, False, {}
 
     def test_login_temporary_and_long_lived(self):
         self.token = {}
@@ -189,6 +191,94 @@ class TestAWS(Cloud, unittest.TestCase):
         self.token = self.ok("sign_in", **dict(LOGIN, session_token="", image_id=""))["token"]
         self.assertNotIn("session_token", self.token)
         self.assertEqual(self.ok("account")["id"], IDENTITY["Account"])
+
+    def test_a_new_order_under_the_name_of_an_ended_instance(self):
+        s = self.api
+        self.ok("create", **CREATE)
+        first, = s.rented
+        s.instances[-1]["instanceState"]["name"] = "shutting-down"
+        self.assertNotIn(NEW, [row["id"] for row in self.ok("servers")])
+        s.instances[-1]["instanceId"] = "i-22222222"
+        self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
+        self.assertEqual(len(s.rented), 2)
+        second, = s.rented - {first}
+        # Later EC2 no longer lists the ended one, but still knows its token.
+        s.instances = s.instances[:2]
+        s.refused = {first: "IdempotentInstanceTerminated"}
+        self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
+        self.assertEqual(s.rented, {first, second})
+        # Other settings under a used token may belong to an instance that runs. Never order a second one then.
+        s.instances = s.instances[:2]
+        s.refused = {first: "IdempotentParameterMismatch"}
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(s.rented, {first, second})
+
+    def test_create_waits_until_ec2_shows_and_runs_the_instance(self):
+        s = self.api
+        s.hidden = True
+        looks = []
+
+        def later(_):
+            looks.append(len(s.calls))
+            s.instances = s.instances[:2] + [dict(instance(NEW, "new"), instanceState={"name": "pending" if len(looks) < 3 else s.end})]
+
+        for s.end, kind in (("running", None), ("terminated", "refused")):
+            looks.clear()
+            s.instances = s.instances[:2]
+            with mock.patch.object(time, "sleep", side_effect=later), mock.patch.object(provider, "send"):
+                if kind is None:
+                    self.assertEqual(self.client(LOGIN, self.url).create(**CREATE), {"id": NEW})
+                else:
+                    with self.assertRaises(provider.Error) as failure:
+                        self.client(LOGIN, self.url).create(**CREATE)
+                    self.assertEqual(failure.exception.kind, kind)
+            self.assertEqual(len(looks), 3)
+
+    def test_error_codes_of_the_documentation(self):
+        # Codes and their meaning: "Error codes for the Amazon EC2 API"; the shape: "Example error response" there.
+        s = self.api
+        s.error = "DeleteSnapshot"
+        s.snaps.append(snapshot(SID, "before", SNAP))
+        for s.code, kind in (("InvalidSnapshot.InUse", "busy"), ("RequestLimitExceeded", "busy"), ("UnauthorizedOperation", "refused")):
+            self.error(kind, "delete_snapshot", id=SID, name="before")
+        for code in ("PendingSnapshotLimitExceeded", "ConcurrentSnapshotLimitExceeded", "SnapshotCreationPerVolumeRateExceeded"):
+            self.assertEqual(provider.error_kind(400, code), "busy")
+        self.assertEqual(provider.error_kind(503, "RequestLimitExceeded"), "busy")
+
+    def test_a_throttled_question_is_asked_again_and_an_order_is_not(self):
+        s = self.api
+        s.error, s.code = "DescribeInstances", "RequestLimitExceeded"
+        with mock.patch.object(time, "sleep") as pause:
+            with self.assertRaises(provider.Error):
+                self.client(LOGIN, self.url).servers()
+        self.assertEqual((len(s.calls), pause.call_count), (4, 3))
+        s.error = "RunInstances"
+        self.error("busy", "create", **CREATE)
+        self.assertEqual([action for action, _ in s.calls].count("RunInstances"), 1)
+
+    def test_a_new_snapshot_may_be_unknown_at_first(self):
+        s = self.api
+        s.error, s.code = None, "InvalidSnapshot.NotFound"
+        client = self.client(LOGIN, self.url)
+        query = client._query
+
+        def once(action, **params):
+            if action == "DescribeSnapshots" and "SnapshotId.1" in params and not late.called:
+                s.error = "DescribeSnapshots"
+            return query(action, **params)
+
+        with mock.patch.object(time, "sleep", side_effect=lambda _: setattr(s, "error", None)) as late, \
+                mock.patch.object(client, "_query", side_effect=once), mock.patch.object(provider, "send"):
+            client.snapshot(SID, "before")
+        late.assert_called_once()
+
+    def test_offers_leave_out_what_create_cannot_order(self):
+        rows = [dict(instanceType=t, memoryInfo=dict(sizeInMiB=1), supportedUsageClasses=uses, processorInfo={"supportedArchitectures": [a]})
+                for t, uses, a in (("mac2.metal", ["on-demand"], "arm64_mac"), ("p5.48xlarge", ["capacity-block"], "x86_64"),
+                                   ("m5.large", ["on-demand", "spot"], "x86_64"))]
+        del self.token["image_id"]
+        self.api.bad = xml("DescribeInstanceTypesResponse", {"instanceTypeSet": rows})
+        self.assertEqual([row["id"] for row in self.ok("offers")], ["m5.large"])
 
     def test_no_metadata_or_unlisted_region(self):
         endpoints = check.manifest(self.program.parent)["api"]
@@ -310,8 +400,9 @@ class TestAWS(Cloud, unittest.TestCase):
                                                                          "DeleteReplacedRootVolume": "false"}),
                                         ("DescribeReplaceRootVolumeTasks", {"ReplaceRootVolumeTaskId.1": TASK})])
         s.tasks = ["pending", "in-progress", "succeeded"]
-        with mock.patch.object(time, "sleep"), mock.patch.object(provider, "send"):
+        with mock.patch.object(time, "sleep"), mock.patch.object(provider, "send") as said:
             self.client(LOGIN, self.url).revert(SID, "before")
+        self.assertIn(VOLUME, said.call_args.kwargs["say"])
         self.assertFalse(s.tasks)
         s.snaps.append(snapshot(SID, "before", "snap-33333333"))
         self.error("not-found", "delete_snapshot", id=SID, name="before")
@@ -349,8 +440,9 @@ class TestAWS(Cloud, unittest.TestCase):
         s = self.api
         s.hidden = s.lost = True
         self.error("away", "create", **CREATE)
-        s.lost = False
+        s.hidden = s.lost = False
         self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
+        self.assertIn(NEW, self.progress[0]["say"])
         self.assertEqual(len(s.rented), 1)
         token, = s.rented
         self.assertRegex(token, "^[0-9a-f]{64}$")

@@ -54,6 +54,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Cloud:
+    before_delete = 0  # the questions a deletion asks first
+
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         s = self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
@@ -120,7 +122,7 @@ class Cloud:
             s.fail, s.failures = self.write, [failure] * 4
             self.error(kind, "delete", id=self.sid)
             self.assertEqual(len(s.failures), 3)
-        self.assertEqual(len(s.paths), 5)
+        self.assertEqual(len(s.paths), 5 + 4 * self.before_delete)
 
     def test_reads_back_off_at_most_three_times(self):
         s = self.api

@@ -3,6 +3,7 @@
 import contextlib
 import email.utils
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -45,7 +46,15 @@ def timeout(*_):
     raise TimeoutError()
 
 
-def retry_delay(headers, attempt):
+def same_address(value):
+    """One spelling for one address. Anything else stays as it is."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return value
+
+
+def retry_delay(headers, attempt, status):
     value = headers.get("Retry-After")
     if value is not None:
         if value.isascii() and value.isdigit():
@@ -54,8 +63,9 @@ def retry_delay(headers, attempt):
             return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, TypeError, OverflowError):
             pass
+    # Every answer has this header. It only says when to come back once the quota is used up.
     reset = headers.get("RateLimit-Reset", "")
-    if reset.isascii() and reset.isdigit():
+    if status == 429 and reset.isascii() and reset.isdigit():
         return max(0, int(reset) - time.time())
     return 2 ** attempt
 
@@ -120,7 +130,7 @@ class DigitalOcean:
                 except ValueError:
                     raise Error("away", "The API returned invalid JSON.")
             if method == "GET" and attempt < 2 and (status == 429 or status >= 500):
-                self._pause(retry_delay(response, attempt))
+                self._pause(retry_delay(response, attempt, status))
                 continue
             kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
             if status == 422 and path.endswith("/actions"):
@@ -189,7 +199,7 @@ class DigitalOcean:
         addresses = [a for family in ("v4", "v6") for a in net.get(family, [])]
         addresses.sort(key=lambda a: a["type"] != "public")
         size = record["disk"]
-        return {"id": sid, "name": record["name"], "addresses": [a["ip_address"] for a in addresses],
+        return {"id": sid, "name": record["name"], "addresses": [same_address(a["ip_address"]) for a in addresses],
                 "state": self._state(record), "arch": None, "memory_mb": record["memory"],
                 "disks": [{"name": "primary", "size_gb": size, "key": [sid, size]}], "raw": record}
 
@@ -209,6 +219,7 @@ class DigitalOcean:
         if re.fullmatch(r"[0-9]+", str(word)):
             return self.server(number(word))
         matches = []
+        word = same_address(word)
         for record in self._list(COLLECTION):
             row = self._describe(record)
             if word and (word in row["addresses"] or word == record["name"]):
@@ -227,17 +238,22 @@ class DigitalOcean:
         return self._state(self._get(id))
 
     def _action(self, id, action, **fields):
-        path = "/droplets/" + id + "/actions"
-        task = self._api("POST", path, dict(fields, type=action))["action"]
+        self._wait(id, self._api("POST", "/droplets/" + id + "/actions", dict(fields, type=action))["action"])
+
+    def _wait(self, id, task):
         aid = number(task["id"])
         while task["status"] == "in-progress":
-            task = self._api("GET", path + "/" + aid)["action"]
+            task = self._api("GET", "/droplets/" + id + "/actions/" + aid)["action"]
             if number(task["id"]) != aid:
                 raise Error("away", "Unexpected action ID.")
             if task["status"] == "in-progress":
                 self._pause(POLL_SECONDS)
         if task["status"] != "completed":
             raise Error("refused", "The Droplet action failed.")
+
+    def _await_ready(self, id):
+        while self.state(id) == "new":
+            self._pause(POLL_SECONDS)
 
     def _await_state(self, id, wanted, grace=False):
         until = time.monotonic() + GRACE_SECONDS
@@ -257,7 +273,10 @@ class DigitalOcean:
         if not isinstance(on, bool):
             raise Error("refused", "Say whether to power the server on or off.")
         wanted = "on" if on else "off"
-        state = self.state(id)
+        record = self._get(id)
+        if record.get("locked"):
+            raise Error("busy", "The Droplet is locked.")
+        state = self._state(record)
         if state == wanted:
             return
         if state not in ("on", "off"):
@@ -284,8 +303,9 @@ class DigitalOcean:
     def snapshot_problems(self, id, online=True):
         if not isinstance(online, bool):
             raise Error("refused", "Specify whether the snapshot is online.")
-        state = self.state(id)
-        if state not in ("on", "off"):
+        record = self._get(id)
+        state = self._state(record)
+        if record.get("locked") or state not in ("on", "off"):
             return ["The server is busy."]
         if not online and state != "off":
             return ["Power off the server before an offline snapshot."]
@@ -313,11 +333,12 @@ class DigitalOcean:
     def offers(self):
         return [{"id": size["slug"], "title": size["description"], "price": size["price_monthly"],
                  "memory_mb": size["memory"], "disk_gb": size["disk"], "arch": None, "places": size["regions"]}
-                for size in self._list("/sizes") if size["available"]]
+                for size in self._list("/sizes") if size["available"] and size["regions"]]
 
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24-04-x64"):
         found = self._existing(name)
         if found:
+            self._await_ready(found["id"])
             return found
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
@@ -328,8 +349,14 @@ class DigitalOcean:
             body["user_data"] = user_data
         if ssh_key:
             body["ssh_keys"] = [int(ssh_key) if str(ssh_key).isascii() and str(ssh_key).isdigit() else ssh_key]
-        server = self._api("POST", COLLECTION, body)["droplet"]
-        return {"id": number(server["id"]), "name": server["name"]}
+        reply = self._api("POST", COLLECTION, body)
+        sid = number(reply["droplet"]["id"])
+        send(say="Droplet %s is ordered. Waiting until it runs." % sid)
+        # 202 only says that the order was accepted. The linked action says how it ended.
+        for link in (reply.get("links") or {}).get("actions") or []:
+            self._wait(sid, {"id": link["id"], "status": "in-progress"})
+        self._await_ready(sid)
+        return {"id": sid, "name": reply["droplet"]["name"]}
 
     def delete(self, id):
         self._api("DELETE", "/droplets/" + id)
