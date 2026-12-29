@@ -106,7 +106,7 @@ class Cloud(Orders):
         lines[:-1] = [line for line in lines[:-1] if "token" not in line]
         self.progress = lines[:-1]
         for line in self.progress:
-            self.assertEqual(list(line), ["say"])
+            self.assertIn(list(line), (["say"], ["made"]))
         for secret in (SECRET, SESSION, "Authorization"):
             self.assertNotIn(secret, str(self.api.paths))
             self.assertNotIn(secret, str(self.progress))

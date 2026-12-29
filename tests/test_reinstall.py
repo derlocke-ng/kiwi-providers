@@ -69,7 +69,12 @@ class TestHetzner(HostingTools, unittest.TestCase):
         self.refused("busy", "locked")
         self.api.records[1]["locked"] = False
         self.refused("refused", "too long", **{"cloud-init": "x" * 32769})
+        self.ok("reinstall_ready", id="7")
         self.assertEqual(self.api.changes(), [])
+
+    def test_a_volume_is_a_disk_too(self):
+        self.api.records[1]["volumes"] = [4711]
+        self.assertEqual([d["key"] for d in self.ok("server", id="7")["disks"]][1:], ["4711"])
 
     def test_a_lost_answer_is_not_asked_again(self):
         for status, kind in (("cut", "away"), (503, "away"), (403, "refused")):
@@ -87,6 +92,7 @@ class TestContabo(HostingTools, unittest.TestCase):
     provider, id = contabo, "7"
 
     class stub(test_contabo.ContaboAPI):
+        after = ["installing", "running"]
         images = [("Ubuntu 24.04", "u"), ("debian-12", "old"), ("debian-13", DEBIAN), ("debian-13-plesk", "p")]
 
         def reply(self, method, path, body, params):
@@ -94,7 +100,7 @@ class TestContabo(HostingTools, unittest.TestCase):
                 assert params["standardImage"] == "true"
                 return 200, self.page([{"imageId": i, "name": n, "standardImage": True} for n, i in self.images], params, "data")
             if method == "PUT" and path == test_contabo.INSTANCE:
-                self.new_states = ["installing", "running"]
+                self.new_states = list(self.after)
                 return 200, {"data": [{"instanceId": 7, "tenantId": "DE"}]}
             return super().reply(method, path, body, params)
 
@@ -110,7 +116,20 @@ class TestContabo(HostingTools, unittest.TestCase):
         del self.api.records[1]["cancelDate"]
         self.api.records[1]["status"] = "installing"
         self.refused("busy", "busy")
+        self.api.records[1]["status"] = "running"
+        self.api.images = [("Debian 12 (Bookworm)", "old"), ("Debian 13 (Trixie)", DEBIAN)]
+        self.ok("reinstall_ready", id="7")
         self.assertEqual(self.api.changes(), [])
+
+    def test_stopped_on_the_way(self):
+        self.api.after = ["stopped", "stopped", "installing", "running"]
+        self.assertIsNone(self.ok("reinstall", id="7", start=START))
+
+    def test_its_address_without_dhcp(self):
+        self.assertIsNone(self.ok("server", id="7")["network"])
+        self.api.records[1]["ipConfig"] = {"v4": {"ip": "203.0.113.7", "netmaskCidr": 19, "gateway": "203.0.96.1"}, "v6": None}
+        self.assertEqual(self.ok("server", id="7")["network"],
+                         {"address": "203.0.113.7/19", "gateway": "203.0.96.1", "dns": ["8.8.8.8", "8.8.4.4"]})
 
     def test_a_lost_answer_is_not_asked_again(self):
         self.api.fail("PUT", test_contabo.INSTANCE, "cut")
@@ -136,7 +155,7 @@ class TestIonos(CloudTools, unittest.TestCase):
             if op == ("GET", "/locations/de/fra"):
                 return self.reply(200, {"properties": {"imageAliases": s.aliases}})
             wanted = {("POST", dc + "/volumes"): "make", ("POST", TestIonos.VOLUMES): "attach",
-                      ("DELETE", dc + "/volumes/" + TestIonos.OLD): "delete"}
+                      ("DELETE", TestIonos.VOLUMES + "/" + TestIonos.OLD): "detach", ("DELETE", dc + "/volumes/" + TestIonos.OLD): "delete"}
             if op in wanted or op == ("PATCH", test_ionos.PATH):
                 s.steps.append((wanted.get(op, "boot"), body))
                 if self.failure(op):
@@ -160,7 +179,8 @@ class TestIonos(CloudTools, unittest.TestCase):
     def test_a_new_boot_volume_and_the_old_one_deleted(self):
         self.assertIsNone(self.ok("reinstall", id=self.id, start=START))
         steps = dict(self.api.steps)
-        self.assertEqual([s for s, _ in self.api.steps], ["make", "stop", "attach", "boot", "delete", "start"])
+        self.assertEqual([s for s, _ in self.api.steps], ["stop", "make", "attach", "boot", "detach", "delete", "start"])
+        self.assertIn({"made": "volume " + self.FRESH}, self.progress)
         made = steps["make"]["properties"]
         self.assertEqual(base64.b64decode(made.pop("userData")).decode(), SCRIPT)
         self.assertEqual(made, {"name": "system", "type": "SSD", "size": 40, "bus": "VIRTIO", "availabilityZone": "ZONE_1",
@@ -175,12 +195,26 @@ class TestIonos(CloudTools, unittest.TestCase):
         self.refused("not-found", "nothing was erased")
         self.api.pages[self.VOLUMES].append({"id": test_ionos.OTHER, "properties": {"name": "data", "size": 40, "type": "HDD"}})
         self.refused("refused", "2 volumes")
+        self.api.pages[self.VOLUMES].pop()
+        self.api.aliases = ["debian:13"]
+        self.api.record["properties"]["bootCdrom"] = {"id": test_ionos.OTHER}
+        self.refused("refused", "starts from a CD-ROM, so nothing was erased")
+        self.api.record["properties"].update(bootCdrom=None, vmState="PAUSED")
+        self.refused("busy", "between power states")
+        self.api.record["properties"]["vmState"] = "RUNNING"
+        self.ok("reinstall_ready", id=self.id)
         self.assertEqual(self.api.steps, [])
+
+    def test_nothing_new_that_costs_money_before_the_server_is_off(self):
+        self.api.fail, self.api.failures = ("POST", test_ionos.PATH + "/stop"), [422]
+        self.error("refused", "reinstall", id=self.id, start=START)
+        self.assertNotIn("make", dict(self.api.steps))
 
     def test_a_volume_left_behind_is_named(self):
         dc = test_ionos.DCS + "/" + test_ionos.DC
         for op, words in ((("POST", dc + "/volumes"), "attached to no server"), (("POST", self.VOLUMES), "The new volume " + self.FRESH),
                           (("PATCH", test_ionos.PATH), "The new volume " + self.FRESH),
+                          (("DELETE", self.VOLUMES + "/" + self.OLD), "The old volume " + self.OLD),
                           (("DELETE", dc + "/volumes/" + self.OLD), "The old volume " + self.OLD)):
             for failure in (422, "cut"):
                 with self.subTest(op=op, failure=failure):
@@ -239,6 +273,8 @@ class TestAWS(CloudTools, unittest.TestCase):
         self.refused("not-found", "nothing was erased")
         self.api.record["networkInterfaceSet"][0]["association"]["ipOwnerId"] = "amazon"
         self.refused("refused", "no Elastic IP")
+        self.api.record["networkInterfaceSet"][0]["association"]["ipOwnerId"], self.api.known = "123456789012", True
+        self.assertEqual(self.ok("reinstall_ready", id=self.id), AMI)
         self.assertEqual(self.changes(), [])
 
     def test_a_root_volume_that_was_not_replaced(self):

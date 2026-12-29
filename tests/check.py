@@ -25,7 +25,7 @@ GROUPS = {
     "snapshots": {"snapshots": ID, "snapshot": dict(NAMED, description="", online=True), "snapshot_problems": dict(ID, online=True),
                   "revert": NAMED, "delete_snapshot": NAMED},
     "rescue": {"rescue": ID, "rescue_on": ID, "rescue_off": ID},
-    "reinstall": {"reinstall": dict(ID, start={"cloud-init": "#!/bin/bash\n", "ignition": "{}", "public": "ssh-ed25519 AAAA"})},
+    "reinstall": {"reinstall_ready": ID, "reinstall": dict(ID, start={"cloud-init": "#!/bin/bash\n", "ignition": "{}", "public": "ssh-ed25519 AAAA"})},
     "create": {"offers": {}, "create": dict(name="example", offer="small", place="here", user_data="", ssh_key=""), "delete": ID},
 }
 KINDS = ("sign-in", "not-found", "busy", "refused", "away", "not-able")
@@ -68,7 +68,7 @@ def manifest(folder):
     need(path.is_file(), "missing provider.yaml")
     d = read(path)
     keys = set("name title version kind status sign_in fields ids iso can api".split())
-    need(set(d) == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
+    need(set(d) - {"reinstall"} == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
     need(d["name"] == folder.name, "name must match the folder")
     need(text(d["title"]), "missing title")
     need(text(d["version"]) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", d["version"]), "use a version like 1.0.0")
@@ -99,6 +99,8 @@ def manifest(folder):
         need(re.fullmatch(r"# https://\S+.*, read \d{4}-\d\d-\d\d", above), "iso: name the page and the day above it")
     else:
         need(iso is None, "iso is for hosting")
+    if "reinstall" in d:        # what the question before a reinstall says besides, such as a cost
+        need("reinstall" in can and text(d["reinstall"]) and len(d["reinstall"]) <= 140 and d["reinstall"].endswith("."), "reinstall is a sentence")
     addresses = d["api"] if isinstance(d["api"], list) else [d["api"]]
     for address in addresses:
         need(text(address) and not re.search(r"\s", address), "check api")
@@ -148,7 +150,7 @@ def ask(program, question):
     lines = [json.loads(line) for line in result.stdout.splitlines()]
     need(lines and all(isinstance(line, dict) and len(line) == 1 for line in lines), "expected one object per line")
     for line in lines[:-1]:
-        need(text(line.get("say")) or isinstance(line.get("token"), dict), "expected say or token before the answer")
+        need(text(line.get("say")) or text(line.get("made")) or isinstance(line.get("token"), dict), "expected say, made or token before the answer")
     answer = lines[-1]
     if "ok" not in answer:
         e = answer.get("error")
