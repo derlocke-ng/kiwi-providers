@@ -22,7 +22,9 @@ Creation sets the tags `Name` and `kiwi:instance`. Listing, reverting and deleti
 
 **Creation incurs charges.** Select an AMI in the login, an instance type as `offer` and the same region as `place`. Check the AMI, networking, costs and compatibility before launching. The program uses EC2 networking defaults. `ssh_key` is the name of an existing regional EC2 key pair. Give plain text as `user_data` for base64 encoding. Either may be empty.
 
-Creation names the instance ID at once, waits until the instance runs and returns an object with the `id`. It checks all pages for an exact Name tag first and reuses a single match. Use a fresh name for a new rental. A stable [ClientToken](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Run_Instance_Idempotency.html) derived from the region and name protects retries while tags are still becoming visible. Keep the parameters unchanged when retrying. AWS refuses a token whose instance has been terminated. Kiwi then takes the next token for that name. AWS also refuses other settings under a used token, and Kiwi then asks for another name instead of ordering twice. Termination sends just that instance ID. **EC2 can erase volumes with DeleteOnTermination set.** Check the instance's mappings first.
+Kiwi checks all pages for the exact Name tag and the regional [ClientToken](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Run_Instance_Idempotency.html) derived from the region and name. It uses one token per name. An ended instance, conflicting matches or a spent token stop the order. Kiwi never advances to another token. It announces the ID and checks that EC2 shows that exact instance running with an IP address before returning `id`. A single live match gets the same checks. Keep the [latest private token](../README.md#methods) across retries.
+
+Termination targets one instance. Kiwi refuses if any attached EBS volume could be deleted or EC2 omits its deletion flag. Review `DeleteOnTermination` in the EC2 console. Retained volumes can still incur charges.
 
 ## Not there yet
 

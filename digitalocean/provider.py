@@ -19,6 +19,17 @@ TASK_TIMEOUT = 900
 GRACE_SECONDS = 60
 POLL_SECONDS = 2
 
+CHECK_ORDER = "Check the DigitalOcean Control Panel for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
+
 
 class Error(Exception):
     def __init__(self, kind, message):
@@ -48,6 +59,8 @@ def timeout(*_):
 
 def same_address(value):
     """One spelling for one address. Anything else stays as it is."""
+    if not isinstance(value, str):
+        return value
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
@@ -72,6 +85,7 @@ def retry_delay(headers, attempt, status):
 
 class DigitalOcean:
     def __init__(self, token, api=None):
+        self.login = token
         self.base = (api or BASE).rstrip("/")
         self.deadline = time.monotonic() + TASK_TIMEOUT
         self.access = token.get("token")
@@ -193,13 +207,16 @@ class DigitalOcean:
         status = record["status"]
         return {"active": "on", "off": "off"}.get(status, status)
 
+    def _addresses(self, record):
+        net = record.get("networks") or {}
+        addresses = [a for family in ("v4", "v6") for a in net.get(family) or []]
+        addresses.sort(key=lambda a: a.get("type") != "public")
+        return [same_address(a["ip_address"]) for a in addresses]
+
     def _describe(self, record):
         sid = number(record["id"])
-        net = record["networks"]
-        addresses = [a for family in ("v4", "v6") for a in net.get(family, [])]
-        addresses.sort(key=lambda a: a["type"] != "public")
         size = record["disk"]
-        return {"id": sid, "name": record["name"], "addresses": [same_address(a["ip_address"]) for a in addresses],
+        return {"id": sid, "name": record["name"], "addresses": self._addresses(record),
                 "state": self._state(record), "arch": None, "memory_mb": record["memory"],
                 "disks": [{"name": "primary", "size_gb": size, "key": [sid, size]}], "raw": record}
 
@@ -229,9 +246,14 @@ class DigitalOcean:
     def _existing(self, name):
         if not isinstance(name, str) or not name.strip() or name.strip() != name:
             raise Error("refused", "Give a server name without surrounding spaces.")
+        self.order_error = CHECK_ORDER
         # Finish the entire lookup before sending a single billable request.
-        matches = [number(record["id"]) for record in self._list(COLLECTION) if name == record["name"]]
+        records = list(self._list(COLLECTION))
+        if len({number(r["id"]) for r in records}) != len(records):
+            raise Error("away", CHECK_ORDER)
+        matches = [number(record["id"]) for record in records if name == record["name"]]
         if matches:
+            self._remember(name, True)
             return {"id": unique(matches), "name": name}
 
     def state(self, id):
@@ -252,7 +274,16 @@ class DigitalOcean:
             raise Error("refused", "The Droplet action failed.")
 
     def _await_ready(self, id):
-        while self.state(id) == "new":
+        while True:
+            row = self._get(id)
+            if not row.get("locked") and row["status"] != "new":
+                if row["status"] != "active":
+                    self.order_error = None
+                    raise Error("refused", "Droplet %s is not running, so check it in the DigitalOcean Control Panel." % id)
+                if not has_address(self._addresses(row)):
+                    self.order_error = None
+                    raise Error("busy", "Droplet %s is running without an IP address, so check networking in the DigitalOcean Control Panel." % id)
+                return
             self._pause(POLL_SECONDS)
 
     def _await_state(self, id, wanted, grace=False):
@@ -335,11 +366,23 @@ class DigitalOcean:
                  "memory_mb": size["memory"], "disk_gb": size["disk"], "arch": None, "places": size["regions"]}
                 for size in self._list("/sizes") if size["available"] and size["regions"]]
 
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        orders = self.login.get("orders", [])
+        if name not in orders:
+            self.login = dict(self.login, orders=orders + [name])
+            send(token=self.login)
+        elif not found:
+            raise Error("refused", CHECK_ORDER)
+
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24-04-x64"):
         found = self._existing(name)
         if found:
+            send(say="Droplet %s already exists. Checking whether it runs." % found["id"])
             self._await_ready(found["id"])
             return found
+        self.order_error = None
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
         body = {"name": name, "size": offer, "region": place, "image": image}
@@ -349,6 +392,7 @@ class DigitalOcean:
             body["user_data"] = user_data
         if ssh_key:
             body["ssh_keys"] = [int(ssh_key) if str(ssh_key).isascii() and str(ssh_key).isdigit() else ssh_key]
+        self._remember(name, False)
         reply = self._api("POST", COLLECTION, body)
         sid = number(reply["droplet"]["id"])
         send(say="Droplet %s is ordered. Waiting until it runs." % sid)
@@ -363,6 +407,7 @@ class DigitalOcean:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -375,11 +420,14 @@ def main():
             client._token()
         send(ok=getattr(client, method)(**args))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete reply from the API. Check the server before retrying."})
+        kind, message = "away", "No complete reply from the API. Check the server before retrying."
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the API response."})
+        kind, message = "refused", "Check the question and the API response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":

@@ -74,6 +74,13 @@ class Cloud:
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(list(self.tmp.iterdir()), [])
         lines = [json.loads(line) for line in result.stdout.splitlines()]
+        # Kiwi saves renewals on receipt, even when the final answer is an error.
+        for line in lines[:-1]:
+            if "token" in line:
+                self.assertEqual(list(line), ["token"])
+                self.token = line["token"]
+                self.assertIsInstance(self.token, dict)
+        lines[:-1] = [line for line in lines[:-1] if "token" not in line]
         self.progress = lines[:-1]
         for line in self.progress:
             self.assertEqual(list(line), ["say"])
@@ -81,7 +88,8 @@ class Cloud:
             self.assertNotIn(secret, str(self.api.paths))
             self.assertNotIn(secret, str(self.progress))
             self.assertNotIn(secret, str(lines[-1].get("error")))
-        return lines[-1]
+        self.answer = lines[-1]
+        return self.answer
 
     def ok(self, method, **args):
         answer = self.ask(method, **args)
@@ -149,7 +157,8 @@ class Cloud:
         s.fail = self.rent
         for status, kind in ((429, "busy"), (502, "away")):
             s.failures = [status] * 4
-            self.error(kind, "create", **self.create)
+            self.error(kind, "create", **dict(self.create, name=str(status)))
+            self.error("refused", "create", **dict(self.create, name=str(status)))
             self.assertEqual(len(s.failures), 3)
 
     def test_secrets_as_arguments_are_not_used_in_diagnostics_or_urls(self):
@@ -171,3 +180,14 @@ class Cloud:
             with self.assertRaises(self.provider.Error):
                 self.client(self.login, bad)
         self.assertFalse(self.api.paths)
+
+    def test_invisible_order_after_a_cut_is_never_repeated(self):
+        s = self.api
+        s.fail, s.failures = self.rent, ["cut"]
+        self.error("away", "create", **self.create)
+        self.assertRegex(self.answer["error"]["text"], r"^Check the [^.]+(console|Console|Panel)[^.]+\.$")
+        for args in (self.create, dict(self.create, offer=self.other_offer)):
+            answer = self.ask("create", **args)
+            orders = [c for c in s.calls if (c[:2] if isinstance(self.rent, tuple) else c[0]) == self.rent]
+            self.assertEqual(len(orders), 1)
+            self.assertRegex(answer["error"]["text"], "EC2|IONOS")

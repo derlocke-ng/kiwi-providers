@@ -152,6 +152,13 @@ class Hosting:
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.lines = [json.loads(line) for line in result.stdout.splitlines()]
+        # Kiwi saves renewals on receipt, even when the final answer is an error.
+        for line in self.lines[:-1]:
+            if "token" in line:
+                self.assertEqual(list(line), ["token"])
+                self.token = line["token"]
+                self.assertIsInstance(self.token, dict)
+        self.lines[:-1] = [line for line in self.lines[:-1] if "token" not in line]
         for line in self.lines[:-1]:
             self.assertEqual(list(line), ["say"])
         for secret in (ACCESS, PASSWORD, SECRET, "Authorization", "rescue-password", "wrong-token"):
@@ -386,7 +393,7 @@ class Hosting:
         api.new_states = [api.intermediate if api.intermediate != "migrating" else "initializing", api.running]
         with mock.patch.object(p, "send") as said, mock.patch.object(time, "sleep"):
             self.assertEqual(self.client(self.token, self.url).create(**CREATE)["id"], "9")
-        self.assertIn(" 9 ", said.call_args_list[0].kwargs["say"])
+        self.assertIn(" 9 ", next(c.kwargs["say"] for c in said.call_args_list if "say" in c.kwargs))
         self.assertFalse(api.new_states)
         self.assertEqual(api.paths()[-1], ("GET", api.collection + "/9"))
         # The answer to an order that was lost: the server is found, and waited for as well.
@@ -402,11 +409,13 @@ class Hosting:
         self.error("refused", "create", **CREATE)
         self.assertFalse(api.changes())
         for code, kind in [(503, "away"), (429, "busy")]:
-            for method, path, args in [("create", api.collection, CREATE), ("delete", api.deletion[1], {"id": "7"})]:
+            for method, path, args in [("create", api.collection, dict(CREATE, name=str(code))), ("delete", api.deletion[1], {"id": "7"})]:
                 api.calls.clear()
                 verb = "POST" if method == "create" else api.deletion[0]
                 api.fail(verb, path, code, **{"Retry-After": "0"})
                 self.error(kind, method, **args)
+                if method == "create":
+                    self.error("refused", method, **args)
                 self.assertEqual(len(api.changes()), 1)
 
     def test_no_retry_of_power_write_or_echo_of_arguments(self):
@@ -437,3 +446,58 @@ class Hosting:
         self.error("not-found", "revert", id="7", name="copy")
         self.error("not-found", "delete_snapshot", id="7", name="copy")
         self.assertEqual(api.changes(), api.snapshot_calls)
+
+    def test_invisible_order_after_a_cut_is_never_repeated(self):
+        api = self.api
+        api.lose = True
+        self.error("away", "create", **CREATE)
+        self.assertRegex(self.lines[-1]["error"]["text"], r"^Check the [^.]+(console|Console|Panel)[^.]+\.$")
+        api.records.pop()
+        api.lose = False
+        for args in (CREATE, dict(CREATE, offer="changed")):
+            answer = self.ask("create", **args)
+            self.assertEqual(len(api.changes()), 1)
+            self.assertRegex(answer["error"]["text"], "Contabo|DigitalOcean|Hetzner")
+
+    def test_repeated_inventory_cannot_rent(self):
+        self.api.records.append(self.api.records[0])
+        self.error("away", "create", **CREATE)
+        self.assertFalse(self.api.changes())
+
+    def test_known_name_stays_used_after_disappearing(self):
+        self.ok("create", **dict(CREATE, name="pear"))
+        self.api.records.pop()
+        self.assertIn("error", self.ask("create", **dict(CREATE, name="pear")))
+        self.assertFalse(self.api.changes())
+
+    def test_new_and_found_servers_must_run(self):
+        api = self.api
+        api.new_states = [api.off]
+        self.assertIn("error", self.ask("create", **CREATE))
+        for state in (api.off, "archive", "deleting", "error"):
+            api.new_states = [state]
+            with self.subTest(state=state):
+                self.assertIn("error", self.ask("create", **CREATE))
+        self.assertEqual(len(api.changes()), 1)
+
+    def test_running_without_an_address(self):
+        self.api.records[1].update(ipConfig=None, additionalIps=[], networks={}, public_net={}, private_net=[])
+        answer = self.ask("create", **dict(CREATE, name="pear"))
+        self.assertIn("address", answer["error"]["text"])
+        self.assertFalse(self.api.changes())
+
+
+class Locking:
+    def test_locked_server_waits(self):
+        api = self.api
+        row = api.records[1]
+        row["locked"] = True
+        client = self.client(self.token, self.url)
+        with mock.patch.object(self.provider, "send"), mock.patch.object(client, "_pause", side_effect=lambda _: row.update(locked=False)) as pause:
+            self.assertEqual(client.create(**dict(CREATE, name="pear"))["id"], "7")
+        pause.assert_called_once()
+        self.assertFalse(api.changes())
+
+    def test_boolean_is_not_an_address(self):
+        for value in (True, False):
+            self.assertIs(self.provider.same_address(value), value)

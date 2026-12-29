@@ -6,6 +6,7 @@ import email.utils
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -33,6 +34,17 @@ ca-central-1 ca-west-1 eu-central-1 eu-central-2 eu-north-1 eu-south-1 eu-south-
 eu-west-3 il-central-1 me-central-1 me-south-1 mx-central-1 sa-east-1 sa-west-1 us-east-1 us-east-2
 us-gov-east-1 us-gov-west-1 us-west-1 us-west-2
 """.split()
+
+CHECK_ORDER = "Check the EC2 console for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
 
 
 class Error(Exception):
@@ -177,6 +189,7 @@ def root_volume(item):
 
 class EC2:
     def __init__(self, credentials, api=None):
+        self.login = credentials
         keys = ("region", "access_key_id", "secret_access_key", "session_token", "image_id")
         self.credentials = {k: credentials[k] for k in keys if credentials.get(k)}
         self.region = credentials.get("region")
@@ -301,11 +314,17 @@ class EC2:
             rows = self._shown(lambda: self._instances(**{"InstanceId.1": id}))
             if not rows:
                 raise Error("away", "Instance %s is ordered but EC2 does not show it yet." % id)
-            state = state_of(rows[0])
-            if state == "on":
+            if len(rows) != 1 or rows[0].findtext("instanceId") != id:
+                raise Error("away", CHECK_ORDER)
+            state = required(rows[0], "instanceState/name")
+            if state == "running":
+                if not has_address(addresses(rows[0])):
+                    self.order_error = None
+                    raise Error("busy", "Instance %s runs without an IP address, so check networking in the EC2 console." % id)
                 return
             if state != "pending":
-                raise Error("refused", "Instance %s ended before it ran. See the reason in the EC2 console." % id)
+                self.order_error = None
+                raise Error("refused", "Instance %s is not running, so check its state in the EC2 console." % id)
             self._pause()
 
     def servers(self):
@@ -416,48 +435,59 @@ class EC2:
                          "disk_gb": size, "price": None, "arch": arch(cpu), "places": [self.region]})
         return rows
 
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        orders = self.login.get("orders", [])
+        if name not in orders:
+            self.login = dict(self.login, orders=orders + [name])
+            send(token=self.login)
+        elif not found:
+            raise Error("refused", CHECK_ORDER)
+
     def create(self, name, offer, place, user_data="", ssh_key=""):
         if (not isinstance(name, str) or not name.strip() or place != self.region
                 or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+", offer)):
             raise Error("refused", "Supply a name, instance type and the signed-in region.")
+        token = hashlib.sha256(("kiwi/" + self.region + "/" + name).encode()).hexdigest()
+        self.order_error = CHECK_ORDER
         known = self._instances()
-        matches = [i for i in known if tag(i, "Name") == name and state_of(i) not in ENDED]
-        if len(matches) > 1:
-            raise Error("refused", "Multiple EC2 instances have that name.")
+        if len({instance_id(required(i, "instanceId")) for i in known}) != len(known):
+            raise Error("away", CHECK_ORDER)
+        matches = [i for i in known if tag(i, "Name") == name or i.findtext("clientToken") == token]
         if matches:
-            return {"id": instance_id(required(matches[0], "instanceId"))}
-        if not self.image:
-            raise Error("refused", "Select an AMI when signing in before creating an instance.")
-        # Regional idempotency even while the Name tag is not yet visible to DescribeInstances.
-        params = tags("instance", [("Name", name)])
-        if user_data:
-            params["UserData"] = base64.b64encode(user_data.encode()).decode()
-        if ssh_key:
-            params["KeyName"] = ssh_key
-        params.update(MinCount=1, MaxCount=1, ImageId=self.image, InstanceType=offer)
-        ended = {i.findtext("clientToken") for i in known if state_of(i) in ENDED}
-        for turn in range(100):
-            # A token whose instance has ended is used up. The next one is just as predictable, so a retry finds its own order.
-            token = hashlib.sha256("/".join(["kiwi", self.region, name, *([str(turn)] if turn else [])]).encode()).hexdigest()
-            if token in ended:
-                continue
-            try:
-                result = self._query("RunInstances", ClientToken=token, **params)
-            except Error as e:
-                if e.code == "IdempotentInstanceTerminated":
-                    continue
-                if e.code == "IdempotentParameterMismatch":
-                    raise Error("refused", "This name was ordered before with other settings. Look at EC2 or choose another name.")
-                raise
-            if result.findtext("instancesSet/item/instanceState/name") not in ENDED:
-                sid = instance_id(required(result, "instancesSet/item/instanceId"))
-                send(say="Instance %s is ordered. Waiting until it runs." % sid)
-                self._await_running(sid)
-                return {"id": sid}
-        raise Error("refused", "Choose another name.")
+            self._remember(name, True)
+            if len(matches) != 1 or tag(matches[0], "Name") != name:
+                raise Error("refused", CHECK_ORDER)
+            item = matches[0]
+        else:
+            self.order_error = None
+            if not self.image:
+                raise Error("refused", "Select an AMI when signing in before creating an instance.")
+            params = tags("instance", [("Name", name)])
+            if user_data:
+                params["UserData"] = base64.b64encode(user_data.encode()).decode()
+            if ssh_key:
+                params["KeyName"] = ssh_key
+            self._remember(name, False)
+            # Never advance to another token, even if EC2 says this one is spent.
+            result = self._query("RunInstances", ClientToken=token, MinCount=1, MaxCount=1,
+                                 ImageId=self.image, InstanceType=offer, **params)
+            item, = items(result, "instancesSet")
+        sid = instance_id(required(item, "instanceId"))
+        send(say="Instance %s is ordered. Checking whether it runs." % sid)
+        if item.findtext("instanceState/name") in ENDED:
+            self.order_error = None
+            raise Error("refused", "Instance %s has ended, so check its launch history in the EC2 console." % sid)
+        self._await_running(sid)
+        return {"id": sid}
 
     def delete(self, id):
-        result = self._query("TerminateInstances", **{"InstanceId.1": instance_id(id)})
+        item = self._instance(id)
+        for disk in item.findall("blockDeviceMapping/item"):
+            if disk.find("ebs") is not None and disk.findtext("ebs/deleteOnTermination") != "false":
+                raise Error("refused", "Check DeleteOnTermination for all attached volumes in the EC2 console before terminating.")
+        result = self._query("TerminateInstances", **{"InstanceId.1": id})
         if required(result, "instancesSet/item/instanceId") != id:
             raise Error("away", "EC2 did not confirm termination for this instance.")
 
@@ -521,6 +551,8 @@ class EC2:
         item = self._instance(id)
         if state_of(item) != "on" or not root_volume(item):
             raise Error("refused", "Root replacement requires a running EBS-backed instance.")
+        if not re.fullmatch(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})", root_volume(item)):
+            raise Error("refused", "EC2 did not identify the root volume.")
         snap = self._named(id, name)
         if snap["state"] != "completed":
             raise Error("busy", "The snapshot is not ready.")
@@ -548,6 +580,7 @@ class EC2:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -557,11 +590,14 @@ def main():
         client = EC2(args if login else q.get("token", {}), q.get("api"))
         send(ok=getattr(client, method)(**({} if login else args)))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete answer from AWS."})
+        kind, message = "away", "No complete answer from AWS."
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the AWS response."})
+        kind, message = "refused", "Check the question and the AWS response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":

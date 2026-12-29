@@ -47,7 +47,7 @@ def instance(sid, name):
                 ipAddress="192.0.2.1", privateIpAddress="10.0.0.1", dnsName="fruit.example",
                 networkInterfaceSet=[dict(ipv6AddressesSet=[{"ipv6Address": "2001:db8::1"}])],
                 rootDeviceName="/dev/sda1", rootDeviceType="ebs", tagSet=[{"key": "Name", "value": name}],
-                blockDeviceMapping=[dict(deviceName="/dev/sda1", ebs=dict(volumeId=VOLUME))])
+                blockDeviceMapping=[dict(deviceName="/dev/sda1", ebs=dict(volumeId=VOLUME, deleteOnTermination="false"))])
 
 
 def snapshot(sid, name, key):
@@ -76,7 +76,7 @@ class AwsHandler(Handler):
         if s.bad is not None:
             return self.reply(200, s.bad)
         if s.error == action:
-            return self.reply(400, xml("Response", {"Errors": {"Error": {"Code": s.code, "Message": ECHO}}}))
+            return self.reply(s.status, xml("Response", {"Errors": {"Error": {"Code": s.code, "Message": ECHO}}}))
 
         def answer(**fields):
             self.reply(200, xml(action + "Response", fields))
@@ -123,7 +123,7 @@ class AwsHandler(Handler):
                 s.instances.append(dict(instance(NEW, params["TagSpecification.1.Tag.1.Value"]), clientToken=token))
             if s.lost:
                 return
-            return answer(instancesSet=[dict(instanceId=NEW)])
+            return answer(instancesSet=[dict(instanceId=NEW, instanceState={"name": getattr(s, "launch", "pending")})])
         if action == "DescribeSnapshots":
             if "SnapshotId.1" in params:
                 rows = [row for row in s.snaps if row["snapshotId"] == params["SnapshotId.1"]]
@@ -167,6 +167,8 @@ class TestAWS(Cloud, unittest.TestCase):
     login, private = LOGIN, {"secret_access_key", "session_token"}
     read, write = "GetCallerIdentity", "TerminateInstances"
     inventory, rent, create = "DescribeInstances", "RunInstances", CREATE
+    before_delete = 1
+    other_offer = "t3.large"
     sid, bad_ids = SID, ("i-1", "i-123456789", "i-gggggggg", "vol-abcdef12", SID + "0")
     groups = {"servers", "power", "snapshots", "create"}
 
@@ -175,6 +177,7 @@ class TestAWS(Cloud, unittest.TestCase):
         s = self.api
         s.record = instance(SID, "fruit")
         s.instances = [instance(OTHER, "other"), s.record]
+        s.status = 400
         s.session, s.error, s.bad, s.change = SESSION, None, None, None
         s.tasks, s.states, s.snap_states = [], [], []
         s.snaps = [snapshot(OTHER, "before", "snap-ffffaaaa")]
@@ -192,26 +195,64 @@ class TestAWS(Cloud, unittest.TestCase):
         self.assertNotIn("session_token", self.token)
         self.assertEqual(self.ok("account")["id"], IDENTITY["Account"])
 
-    def test_a_new_order_under_the_name_of_an_ended_instance(self):
+    def test_ended_name_never_rotates_token(self):
         s = self.api
         self.ok("create", **CREATE)
-        first, = s.rented
         s.instances[-1]["instanceState"]["name"] = "shutting-down"
         self.assertNotIn(NEW, [row["id"] for row in self.ok("servers")])
-        s.instances[-1]["instanceId"] = "i-22222222"
-        self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
-        self.assertEqual(len(s.rented), 2)
-        second, = s.rented - {first}
-        # Later EC2 no longer lists the ended one, but still knows its token.
-        s.instances = s.instances[:2]
-        s.refused = {first: "IdempotentInstanceTerminated"}
-        self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
-        self.assertEqual(s.rented, {first, second})
-        # Other settings under a used token may belong to an instance that runs. Never order a second one then.
-        s.instances = s.instances[:2]
-        s.refused = {first: "IdempotentParameterMismatch"}
         self.error("refused", "create", **CREATE)
-        self.assertEqual(s.rented, {first, second})
+        s.instances.pop()
+        self.error("refused", "create", **CREATE)
+        self.assertEqual([a for a, _ in s.calls].count("RunInstances"), 1)
+
+    def test_used_token_without_visible_tag(self):
+        s = self.api
+        s.record["clientToken"] = hashlib.sha256(("kiwi/" + REGION + "/new").encode()).hexdigest()
+        s.record["instanceState"]["name"] = "terminated"
+        self.error("refused", "create", **CREATE)
+        self.assertNotIn("RunInstances", [a for a, _ in s.calls])
+
+    def test_idempotency_errors_are_terminal(self):
+        s = self.api
+        for code in ("IdempotentInstanceTerminated", "IdempotentParameterMismatch"):
+            first = hashlib.sha256(("kiwi/" + REGION + "/" + code).encode()).hexdigest()
+            s.refused[first] = code
+            self.error("refused", "create", **dict(CREATE, name=code))
+            self.assertIn("EC2", self.ask("create", **dict(CREATE, name=code))["error"]["text"])
+        self.assertEqual([a for a, _ in s.calls].count("RunInstances"), 2)
+        self.assertFalse(s.rented)
+
+    def test_immediate_launch_failure_names_id_and_stops(self):
+        s = self.api
+        s.launch = "terminated"
+        self.error("refused", "create", **CREATE)
+        self.assertIn(NEW, self.progress[0]["say"])
+        self.assertEqual([a for a, _ in s.calls].count("RunInstances"), 1)
+
+    def test_found_pending_then_running_or_stopped(self):
+        s = self.api
+        s.record["instanceState"]["name"] = "pending"
+        s.states = ["pending", "running"]
+        with mock.patch.object(time, "sleep"), mock.patch.object(provider, "send"):
+            self.assertEqual(self.client(LOGIN, self.url).create(**dict(CREATE, name="fruit")), {"id": SID})
+        self.assertFalse(s.states)
+        s.record["instanceState"]["name"] = "stopped"
+        self.error("refused", "create", **dict(CREATE, name="fruit"))
+        self.assertEqual({a for a, _ in s.calls}, {"DescribeInstances"})
+
+    def test_wrong_or_ambiguous_instance_while_waiting(self):
+        client = self.client(LOGIN, self.url)
+
+        def row(sid):
+            return provider.parse(xml("item", instance(sid, "fruit")))
+        for rows in ([row(OTHER)], [row(SID), row(OTHER)]):
+            with mock.patch.object(client, "_instances", return_value=rows), self.assertRaises(provider.Error):
+                client._await_running(SID)
+
+    def test_running_without_an_address(self):
+        for key in ("ipAddress", "privateIpAddress", "networkInterfaceSet"):
+            del self.api.record[key]
+        self.assertIn("address", self.ask("create", **dict(CREATE, name="fruit"))["error"]["text"])
 
     def test_create_waits_until_ec2_shows_and_runs_the_instance(self):
         s = self.api
@@ -220,17 +261,17 @@ class TestAWS(Cloud, unittest.TestCase):
 
         def later(_):
             looks.append(len(s.calls))
-            s.instances = s.instances[:2] + [dict(instance(NEW, "new"), instanceState={"name": "pending" if len(looks) < 3 else s.end})]
+            s.instances = s.instances[:2] + [dict(instance(NEW, s.end), instanceState={"name": "pending" if len(looks) < 3 else s.end})]
 
         for s.end, kind in (("running", None), ("terminated", "refused")):
             looks.clear()
             s.instances = s.instances[:2]
             with mock.patch.object(time, "sleep", side_effect=later), mock.patch.object(provider, "send"):
                 if kind is None:
-                    self.assertEqual(self.client(LOGIN, self.url).create(**CREATE), {"id": NEW})
+                    self.assertEqual(self.client(LOGIN, self.url).create(**dict(CREATE, name=s.end)), {"id": NEW})
                 else:
                     with self.assertRaises(provider.Error) as failure:
-                        self.client(LOGIN, self.url).create(**CREATE)
+                        self.client(LOGIN, self.url).create(**dict(CREATE, name=s.end))
                     self.assertEqual(failure.exception.kind, kind)
             self.assertEqual(len(looks), 3)
 
@@ -302,6 +343,11 @@ class TestAWS(Cloud, unittest.TestCase):
         for encoding in ("utf-8", "utf-16"):
             self.api.bad = doc.encode(encoding)
             self.error("away", "account")
+
+    def test_same_instance_on_two_pages_cannot_rent(self):
+        self.api.instances.append(self.api.record)
+        self.error("away", "create", **CREATE)
+        self.assertNotIn("RunInstances", [action for action, _ in self.api.calls])
 
     def test_incomplete_or_repeated_inventory_cannot_rent(self):
         for page in ({}, {"reservationSet": [{}]}, {"reservationSet": [], "nextToken": "same"}):
@@ -436,11 +482,14 @@ class TestAWS(Cloud, unittest.TestCase):
         self.error("refused", "create", **CREATE)
         self.assertEqual(sum(action == "RunInstances" for action, _ in s.calls), 1)
 
-    def test_client_token_also_covers_eventual_consistency(self):
+    def test_hidden_order_waits_for_visibility_without_resubmitting(self):
         s = self.api
         s.hidden = s.lost = True
         self.error("away", "create", **CREATE)
         s.hidden = s.lost = False
+        self.error("refused", "create", **CREATE)
+        self.assertEqual([a for a, _ in s.calls].count("RunInstances"), 1)
+        s.instances.append(instance(NEW, "new"))
         self.assertEqual(self.ok("create", **CREATE), {"id": NEW})
         self.assertIn(NEW, self.progress[0]["say"])
         self.assertEqual(len(s.rented), 1)
@@ -448,3 +497,38 @@ class TestAWS(Cloud, unittest.TestCase):
         self.assertRegex(token, "^[0-9a-f]{64}$")
         self.ok("create", **dict(CREATE, name="different"))
         self.assertEqual(len(s.rented), 2)
+
+    def test_xml_throttling_on_429_and_503(self):
+        s = self.api
+        for s.status in (429, 503):
+            s.error, s.code = "DescribeInstances", "RequestLimitExceeded"
+            with mock.patch.object(time, "sleep") as pause, self.assertRaises(provider.Error) as failure:
+                self.client(LOGIN, self.url).servers()
+            self.assertEqual((pause.call_count, failure.exception.kind, failure.exception.code), (3, "busy", s.code))
+            s.error = "RunInstances"
+            self.error("busy", "create", **dict(CREATE, name=str(s.status)))
+        self.assertEqual([a for a, _ in s.calls].count("RunInstances"), 2)
+
+    def test_missing_replacement_task_is_polled_again(self):
+        s = self.api
+        s.snaps.append(snapshot(SID, "before", SNAP))
+        s.error, s.code = "DescribeReplaceRootVolumeTasks", "InvalidReplaceRootVolumeTaskId.NotFound"
+        with mock.patch.object(time, "sleep", side_effect=lambda _: setattr(s, "error", None)), mock.patch.object(provider, "send"):
+            self.client(LOGIN, self.url).revert(SID, "before")
+        self.assertEqual([a for a, _ in s.calls][-3:], ["CreateReplaceRootVolumeTask"] + ["DescribeReplaceRootVolumeTasks"] * 2)
+
+    def test_untrusted_root_volume_is_not_printed(self):
+        s = self.api
+        s.record["blockDeviceMapping"][0]["ebs"]["volumeId"] = SECRET
+        s.snaps.append(snapshot(SID, "before", SNAP))
+        self.error("refused", "revert", id=SID, name="before")
+        self.assertNotIn("CreateReplaceRootVolumeTask", [a for a, _ in s.calls])
+
+    def test_termination_must_not_erase_a_volume(self):
+        for flag in ("true", None):
+            disk = {"volumeId": "vol-aaaaaaaa"}
+            if flag:
+                disk["deleteOnTermination"] = flag
+            self.api.record["blockDeviceMapping"] = [{"deviceName": "/dev/sdb", "ebs": disk}]
+            self.error("refused", "delete", id=SID)
+        self.assertNotIn("TerminateInstances", [a for a, _ in self.api.calls])

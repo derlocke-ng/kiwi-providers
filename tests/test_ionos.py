@@ -64,6 +64,8 @@ class IonosHandler(Handler):
                 link = "https://elsewhere.invalid/more" if offset + 1 < len(rows) else None
                 return self.reply(200, {"items": rows[offset:offset + 1], "offset": offset, "limit": 1,
                                         "_links": {"next": link}})
+            if path == SERVERS + "/" + NEW:
+                return self.reply(200, s.pages[SERVERS][-1])
             if path == PATH:
                 if s.states:
                     s.record["properties"]["vmState"] = s.states.pop(0)
@@ -92,6 +94,7 @@ class TestIonos(Cloud, unittest.TestCase):
     login, private = {"token": SECRET}, {"token", "password"}
     read, write = ("GET", DCS), ("DELETE", PATH)
     inventory, rent, create = ("GET", SERVERS), ("POST", SERVERS), CREATE
+    other_offer = OTHER
     sid, bad_ids = SID, (SERVER, "dc/" + SERVER, DC + "/id", SID.replace("a", "g"))
     groups = {"servers", "power", "create"}
     before_delete = 2
@@ -144,6 +147,10 @@ class TestIonos(Cloud, unittest.TestCase):
         for state, wanted in (("SHUTOFF", "off"), ("SUSPENDED", "off"), ("SHUTDOWN", "SHUTDOWN"), ("PAUSED", "PAUSED")):
             self.api.record["properties"]["vmState"] = state
             self.assertEqual(self.ok("state", id=SID), wanted)
+
+    def test_boolean_nic_value_is_not_an_address(self):
+        self.api.pages[PATH + "/nics"][1]["properties"]["ips"] = [True]
+        self.error("not-found", "find", word="0.0.0.1")
 
     def test_power_checks_request_then_vm_and_busy(self):
         s = self.api
@@ -208,14 +215,17 @@ class TestIonos(Cloud, unittest.TestCase):
                                              "disk_gb": 40, "arch": None, "places": [OTHER, DC]}])
         for arg in ("user_data", "ssh_key"):
             self.error("refused", "create", **dict(CREATE, **{arg: SECRET}))
-        self.assertEqual(self.ok("create", **CREATE), {"id": DC + "/" + NEW})
+        # A new Cube has no NIC in this request.
+        self.assertIn("address", self.ask("create", **CREATE)["error"]["text"])
+        self.assertIn(DC + "/" + NEW, self.progress[0]["say"])
         # The volume is the one in the example at docs.ionos.com/cloud/compute-services/cubes/api-how-tos/create-an-instance.
-        order = lambda **volume: {"properties": {"name": "new", "templateUuid": TEMPLATE, "type": "CUBE"},
-                                  "entities": {"volumes": {"items": [{"properties": dict(volume, name="new", type="DAS")}]}}}
-        self.assertEqual(self.api.calls[-2:], [("POST", SERVERS, {}, order(licenceType="LINUX")), ("GET", STATUS, {}, None)])
+        order = lambda name, **volume: {"properties": {"name": name, "templateUuid": TEMPLATE, "type": "CUBE"},
+                                  "entities": {"volumes": {"items": [{"properties": dict(volume, name=name, type="DAS")}]}}}
+        self.assertEqual(self.api.calls[-4:-2], [("POST", SERVERS, {}, order("new", licenceType="LINUX")), ("GET", STATUS, {}, None)])
         self.api.pages[SERVERS].pop()
-        self.ok("create", **dict(CREATE, image=OTHER, ssh_key="ssh-ed25519 AAAA", user_data="#cloud-config\n"))
-        self.assertEqual(self.api.calls[-2][3], order(image=OTHER, sshKeys=["ssh-ed25519 AAAA"], userData="I2Nsb3VkLWNvbmZpZwo="))
+        self.api.pages[SERVERS + "/" + NEW + "/nics"] = self.api.pages[PATH + "/nics"]
+        self.ok("create", **dict(CREATE, name="with-image", image=OTHER, ssh_key="ssh-ed25519 AAAA", user_data="#cloud-config\n"))
+        self.assertEqual(self.api.calls[-5][3], order("with-image", image=OTHER, sshKeys=["ssh-ed25519 AAAA"], userData="I2Nsb3VkLWNvbmZpZwo="))
 
     def test_delete_names_the_volumes_that_stay(self):
         self.api.pages[PATH + "/volumes"][0]["properties"]["type"] = "DAS"
@@ -227,7 +237,8 @@ class TestIonos(Cloud, unittest.TestCase):
     def test_a_found_order_is_waited_for(self):
         s = self.api
         s.record["properties"]["name"], s.record["metadata"]["state"] = "new", "BUSY"
-        with mock.patch.object(time, "sleep", side_effect=lambda _: s.record["metadata"].update(state="AVAILABLE")) as pause:
+        with mock.patch.object(provider, "send"), mock.patch.object(
+                time, "sleep", side_effect=lambda _: s.record["metadata"].update(state="AVAILABLE")) as pause:
             self.assertEqual(self.client(self.login, self.url).create(**CREATE), {"id": SID})
         pause.assert_called_once()
         self.assertEqual({c[0] for c in s.calls}, {"GET"})
@@ -236,7 +247,31 @@ class TestIonos(Cloud, unittest.TestCase):
         s = self.api
         s.lost = True
         self.error("away", "create", **CREATE)
+        s.pages[SERVERS + "/" + NEW + "/nics"] = s.pages[PATH + "/nics"]
         self.assertEqual(self.ok("create", **CREATE), {"id": DC + "/" + NEW})
         s.pages[SERVERS][0]["properties"]["name"] = "new"
         self.error("refused", "create", **CREATE)
-        self.assertEqual([c[0] for c in s.calls], ["GET", "GET", "POST"] + ["GET"] * 6)
+        self.assertEqual([c[0] for c in s.calls], ["GET", "GET", "POST"] + ["GET"] * 9)
+
+    def test_failed_or_unavailable_server(self):
+        record = self.api.record
+        for state in ("FAILED", "INACTIVE", "DESTROYING", None):
+            record["metadata"]["state"] = state
+            self.error("refused", "create", **dict(CREATE, name="fruit"))
+        record["metadata"]["state"] = "AVAILABLE"
+        record["properties"]["vmState"] = "SUSPENDED"
+        self.error("refused", "create", **dict(CREATE, name="fruit"))
+        self.assertEqual({c[0] for c in self.api.calls}, {"GET"})
+
+    def test_busy_then_failed(self):
+        s = self.api
+        s.record["metadata"]["state"] = "BUSY"
+        with mock.patch.object(time, "sleep", side_effect=lambda _: s.record["metadata"].update(state="FAILED")), \
+                mock.patch.object(provider, "send"), self.assertRaises(provider.Error):
+            self.client(self.login, self.url).create(**dict(CREATE, name="fruit"))
+
+    def test_id_before_failed_status(self):
+        self.api.tasks = ["FAILED"]
+        self.error("refused", "create", **CREATE)
+        self.assertIn(DC + "/" + NEW, self.progress[0]["say"])
+        self.assertEqual(self.api.calls[-1][1], STATUS)

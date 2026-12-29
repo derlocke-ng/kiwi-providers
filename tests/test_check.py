@@ -165,3 +165,16 @@ class TestCheck(unittest.TestCase):
                                 'print(json.dumps({"ok": Path(q["args"]["file"]).is_file()}))')
         question = {"do": "upload", "args": check.GROUPS["media"]["upload"]}
         self.assertEqual(check.ask(self.program, question), {"ok": True})
+
+    def test_wait_on_one_branch_is_not_enough(self):
+        for body in ("if match: return match\n        self._wait()", "if not match: self._wait()\n        return match",
+                     "return match\n        self._wait()", "if match: return self._wait()\n        return match"):
+            tree = check.ast.parse("class Cloud:\n    def create(self):\n        %s\n    def _wait(self): pass" % body)
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "_wait or _await"):
+                check.habits(tree)
+
+    def test_other_class_cannot_hide_a_bad_create(self):
+        bad = "class A:\n    def create(self): return 1\n"
+        good = "class B:\n    def create(self): return self._wait()\n    def _wait(self): pass\n"
+        with self.assertRaisesRegex(ValueError, "_wait or _await"):
+            check.habits(check.ast.parse(bad + good))

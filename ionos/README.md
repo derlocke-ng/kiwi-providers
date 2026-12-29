@@ -14,7 +14,9 @@ Power uses `suspend` and `resume` for a Cube and `stop` and `start` for every ot
 
 **Creation incurs charges.** Pick a template UUID from `offers` and an existing datacenter UUID as `place`. Check availability and price with IONOS first. Give a unique name. This requests a Cube together with its own disk, as IONOS demands. The optional `image` argument is the ID of the image for that disk. Without it the disk is empty. `ssh_key` (the public key itself) and `user_data` need the ID of a public Linux image. The new server has no network card, so it has no address until you add one at IONOS.
 
-Creation returns an object with the composite `id`. A single exact name match in that datacenter returns the existing ID. Duplicate matches stop creation. If a reply is lost, check that the server appears at IONOS before retrying. The API extract provides no idempotency key and a name check cannot prevent concurrent creations or cover delays before the server appears. Delete targets only the specified server with `deleteVolumes=false`. Kiwi names the volumes that stay. They cost money until you delete them. What happens to a Cube's own disk is not described.
+Kiwi announces the composite `DATACENTER/SERVER` ID before polling the queued request. For both a new order and a unique exact name match in that datacenter it checks for `AVAILABLE`, a `RUNNING` VM and an IP on a network card. A running Cube without an address gives an error. Add a network card with an IP in IONOS, then retry with the same name and the [latest private token](../README.md#methods) to recover the existing `id`. Duplicate names and missing previous orders stop creation.
+
+Delete targets only the specified server with `deleteVolumes=false`. Kiwi names the volumes that stay. They cost money until you delete them. What happens to a Cube's own disk is not described.
 
 ## Not there yet
 

@@ -2,7 +2,7 @@ import unittest
 from unittest import mock
 
 from digitalocean import provider
-from tests.hosting import API, Hosting, IP, V6, ECHO, CREATE, ACCESS
+from tests.hosting import API, Hosting, Locking, IP, V6, ECHO, CREATE, ACCESS
 
 DROPLETS = "/v2/droplets"
 DROPLET = DROPLETS + "/7"
@@ -72,7 +72,7 @@ class DropletAPI(API):
         return 404, None
 
 
-class TestDigitalOcean(Hosting, unittest.TestCase):
+class TestDigitalOcean(Hosting, Locking, unittest.TestCase):
     provider, client, stub = provider, provider.DigitalOcean, DropletAPI
 
     def test_total_fallback_and_private_address(self):
@@ -95,7 +95,7 @@ class TestDigitalOcean(Hosting, unittest.TestCase):
         self.assertEqual(self.api.paths()[-2:], [("GET", DROPLETS + "/9/actions/7515"), ("GET", DROPLETS + "/9")])
         self.api.records.pop()
         self.api.failed = True
-        self.error("refused", "create", **CREATE)
+        self.error("refused", "create", **dict(CREATE, name="second"))
         self.assertIn("Droplet 9 ", self.lines[0]["say"])
 
     def test_locked_droplet_is_busy(self):

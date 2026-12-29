@@ -49,7 +49,7 @@ class ContaboAPI(API):
         if method == "GET":
             if path == SNAPS:
                 rows = [{"instanceId": i, "snapshotId": "snap-%d" % i, "name": "copy",
-                         "createdDate": "2026-12-01"} for i in self.snap_ids]
+                         "createdDate": "2026-12-01T00:00:00Z"} for i in self.snap_ids]
                 return 200, self.page(rows, params, "data")
             if path in [INSTANCES + "/6/products/available", INSTANCE + "/products/available"]:
                 return 200, {"data": [{"productId": "small", "ramSizeGb": 2, "diskSizeGb": 40,
@@ -112,14 +112,16 @@ class TestContabo(Hosting, unittest.TestCase):
             answer = 200, {"data": [dict(product, locationChangeRequired=relocate)]}
             with mock.patch.object(self.api, "reply", side_effect=lambda m, path, *a: answer if path.endswith("/available") else reply(m, path, *a)):
                 row = self.ok("offers")[0]
-            self.assertEqual((row["id"], row["price"], row["memory_mb"], row["disk_gb"], row["places"]), ("V153", 6.5, 8192, 100, places))
+            self.assertEqual((row["id"], row["price"], row["memory_mb"], row["disk_gb"], row["places"]), ("V153", 6.5, 8192, 200, places))
+            self.assertEqual(row["title"], "VPS M")
 
     def test_cancelled_instance_is_no_answer_to_an_order(self):
         # cancelDate as in the example of the instance record (api-v1.yaml).
         self.api.records.append(dict(self.api.record(8, CREATE["name"]), cancelDate="2021-06-03"))
-        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
-        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
-        self.assertEqual(len(self.api.changes()), 1)
+        self.error("refused", "create", **CREATE)
+        self.api.records.pop()
+        self.error("refused", "create", **CREATE)
+        self.assertFalse(self.api.changes())
 
     def test_order_that_needs_a_person(self):
         self.api.new_states = ["pending_payment"]
@@ -173,3 +175,53 @@ class TestContabo(Hosting, unittest.TestCase):
     def test_requires_existing_ssh_key_id(self):
         self.error("refused", "create", **dict(CREATE, ssh_key="ssh-rsa public key"))
         self.assertFalse(self.api.changes())
+
+    def test_conflicting_locations_are_excluded_in_either_order(self):
+        product = dict(productId="V153", frontendName="Live", ramSizeGb=4, diskSizeGb=140, vsPrice=6)
+        for flags in ((True, False), (False, True)):
+            answers = [(200, {"data": [dict(product, locationChangeRequired=flag)]}) for flag in flags]
+            with mock.patch.object(self.api, "reply", side_effect=answers):
+                row = self.ok("offers")[0]
+                self.assertEqual(row["places"], provider.REGIONS[1:])
+                self.assertEqual((row["title"], row["disk_gb"]), ("Live", 140))
+
+    def test_retry_renews_after_backoff(self):
+        client = self.client(self.token, self.url)
+        replies = [(200, {}, b'{"access_token":"first","expires_in":31}'), (429, {"Retry-After": "2"}, b""),
+                   (200, {}, b'{"access_token":"next"}'), (200, {}, b'{"data":[]}')]
+        with mock.patch.object(client, "_request", side_effect=replies) as request, mock.patch.object(provider, "time") as clock:
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: setattr(clock.monotonic, "return_value", 2)
+            client.account()
+            self.assertEqual(request.call_args.args[3]["Authorization"], "Bearer next")
+
+    def test_missing_invalid_or_short_lifetime(self):
+        for fields, expected in ((b'', 1), (b',"expires_in":"300"', 1), (b',"expires_in":10', 2)):
+            client = self.client(self.token, self.url)
+            reply = 200, {}, b'{"access_token":"abc"' + fields + b'}'
+            with mock.patch.object(client, "_request", return_value=reply) as request, mock.patch.object(provider, "time") as clock:
+                clock.monotonic.return_value = 0
+                client._token()
+                clock.monotonic.return_value = 1
+                client._token()
+                self.assertEqual(request.call_count, expected)
+
+    def test_long_description(self):
+        self.error("refused", "snapshot", id="7", name="copy", description="x"*256)
+        self.assertFalse(self.api.changes())
+
+    def test_rollback_compares_instants_and_refuses_uncertainty(self):
+        client = self.client(self.token, self.url)
+        stamp = "2021-06-02T12:32:03Z"
+        target = dict(name="copy", creationTime=stamp, snapshotId="selected")
+        for date in (stamp, stamp[:-1]+".5Z", "2021-06-02T11:33:03-01:00", "", None, "2021-06-02T10:00:00"):
+            other = dict(name="other", creationTime=date, snapshotId="another")
+            with self.subTest(date=date), mock.patch.object(client, "snapshots", return_value=[target, other]), \
+                    mock.patch.object(client, "_api") as write:
+                with self.assertRaises(provider.Error):
+                    client.revert("7", "copy")
+                write.assert_not_called()
+        earlier = dict(name="other", creationTime="2021-06-02T13:32:02+01:00", snapshotId="another")
+        with mock.patch.object(client, "snapshots", return_value=[target, earlier]), mock.patch.object(client, "_api") as write:
+            client.revert("7", "copy")
+            write.assert_called_once()

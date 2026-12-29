@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Contabo hosting provider. One question per process."""
 import contextlib
+from datetime import datetime
 import email.utils
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -33,6 +35,17 @@ PRODUCTS = [
     ("V11", "VDS XL", 480), ("V16", "VDS XXL", 720),
 ]
 REGIONS = ["EU", "US-central", "US-east", "US-west", "SIN", "UK", "AUS", "JPN", "IND"]
+
+CHECK_ORDER = "Check the Contabo Customer Control Panel for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
 
 
 class Error(Exception):
@@ -80,6 +93,7 @@ class Contabo:
         self.auth = self.base if api else AUTH
         self.credentials = token
         self.access = None
+        self.renew = 0
 
     def _remaining(self):
         left = self.deadline - time.monotonic()
@@ -121,7 +135,7 @@ class Contabo:
                 signal.setitimer(signal.ITIMER_REAL, 0)
 
     def _api(self, method, path, body=None, **query):
-        headers = {"Accept": "application/json", "Authorization": "Bearer " + self._token()}
+        headers = {"Accept": "application/json"}
         data = None
         if body is not None:
             data = json.dumps(body, allow_nan=False).encode()
@@ -129,6 +143,7 @@ class Contabo:
         path = PREFIX + path + ("?" + urllib.parse.urlencode(query) if query else "")
         # Three attempts in all for reads. Never replay a write after an uncertain result.
         for attempt in range(3):
+            headers["Authorization"] = "Bearer " + self._token()
             status, response, raw = self._request(method, self.base, path, headers, data)
             if status < 300:
                 try:
@@ -208,13 +223,16 @@ class Contabo:
         status = record["status"]
         return {"running": "on", "stopped": "off"}.get(status, status)
 
-    def _describe(self, record):
-        sid = number(record["instanceId"])
+    def _addresses(self, record):
         # An instance that is still being set up may have no address yet.
         ips = [((record.get("ipConfig") or {}).get(family) or {}).get("ip") for family in ("v4", "v6")]
         ips.extend((item.get("v4") or {}).get("ip") for item in record.get("additionalIps") or [])
+        return [ip for ip in ips if ip]
+
+    def _describe(self, record):
+        sid = number(record["instanceId"])
         size = record["diskMb"] / 1024
-        return {"id": sid, "name": record.get("displayName") or record["name"], "addresses": [ip for ip in ips if ip],
+        return {"id": sid, "name": record.get("displayName") or record["name"], "addresses": self._addresses(record),
                 "state": self._state(record), "arch": None, "memory_mb": record["ramMb"],
                 "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("createdDate"), size]}],
                 "raw": record}
@@ -244,23 +262,35 @@ class Contabo:
     def _existing(self, name):
         if not isinstance(name, str) or not name.strip() or name.strip() != name:
             raise Error("refused", "Give a server name without surrounding spaces.")
+        self.order_error = CHECK_ORDER
         # Finish the entire lookup before sending a single billable request.
-        # A cancelled instance stays in the list until its last day. It is no answer to a new order.
-        matches = [number(record["instanceId"]) for record in self._list(COLLECTION)
-                   if name in (record["name"], record.get("displayName")) and not record.get("cancelDate")]
+        records = list(self._list(COLLECTION))
+        if len({number(r["instanceId"]) for r in records}) != len(records):
+            raise Error("away", CHECK_ORDER)
+        matches = [record for record in records if name in (record["name"], record.get("displayName"))]
         if matches:
-            return {"id": unique(matches), "name": name}
+            self._remember(name, True)
+            record = unique(matches)
+            if record.get("cancelDate"):
+                raise Error("refused", CHECK_ORDER)
+            return {"id": number(record["instanceId"]), "name": name}
 
     def state(self, id):
         return self._state(self._get(id))
 
     def _await_ready(self, id):
         while True:
-            state = self.state(id)
-            if state in ("on", "off"):
+            row = self._get(id)
+            if row.get("cancelDate"):
+                raise Error("refused", CHECK_ORDER)
+            if row["status"] == "running":
+                if not has_address(self._addresses(row)):
+                    self.order_error = None
+                    raise Error("busy", "Instance %s runs without an IP address, so check the Contabo Customer Control Panel." % id)
                 return
-            if state not in ("provisioning", "installing", "uninstalled", "unknown"):
-                raise Error("busy", "Instance %s is ordered but does not run. Look at it in Contabo's Customer Control Panel." % id)
+            if row["status"] not in ("provisioning", "installing", "uninstalled", "unknown"):
+                self.order_error = None
+                raise Error("busy", "Instance %s is not running, so check the order in the Contabo Customer Control Panel." % id)
             self._pause(POLL_SECONDS)
 
     def _action(self, id, action, body=None):
@@ -369,8 +399,14 @@ class Contabo:
         rows = self.snapshots(id)
         snapshot = unique([s for s in rows if s["name"] == name])
         # Contabo deletes every newer snapshot with a rollback. Nobody has agreed to that yet.
-        if any(s["creationTime"] > snapshot["creationTime"] for s in rows):
-            raise Error("refused", "Contabo would delete the newer snapshots of this instance. Delete them first.")
+        try:
+            created = datetime.fromisoformat(snapshot["creationTime"])
+            safe = created.tzinfo is not None and all(
+                s is snapshot or datetime.fromisoformat(s["creationTime"]) < created for s in rows)
+        except (ValueError, TypeError, OverflowError):
+            safe = False
+        if not safe:
+            raise Error("refused", "Check the snapshot dates in Contabo before rollback, which deletes newer snapshots.")
         self._api("POST", self._snapshot_path(id, snapshot) + "/rollback", {})
 
     def delete_snapshot(self, id, name):
@@ -380,25 +416,41 @@ class Contabo:
         result = {pid: {"id": pid, "title": title, "price": None, "memory_mb": None, "disk_gb": disk, "arch": None,
                         "places": list(REGIONS)} for pid, title, disk in PRODUCTS}
         # Memory and price come only with the products that an existing instance could change to.
+        excluded = set()
         for record in self._list(COLLECTION):
             path = COLLECTION + "/" + number(record["instanceId"]) + "/products/available"
             for product in self._api("GET", path)["data"]:
                 pid, region = product["productId"], record["region"]
-                row = result.setdefault(pid, {"id": pid, "title": product.get("frontendName") or product["name"],
-                                              "disk_gb": product["diskSizeGb"], "arch": None, "places": []})
+                row = result.setdefault(pid, {"id": pid, "arch": None, "places": []})
                 # vsPrice can hold a discount for this one change. A new order pays the full price.
-                row.update(price=product.get("vsOriginalPrice") or product["vsPrice"], memory_mb=int(product["ramSizeGb"] * 1024))
+                row.update(title=product.get("frontendName") or product["name"], disk_gb=product["diskSizeGb"],
+                           price=product.get("vsOriginalPrice") or product["vsPrice"], memory_mb=int(product["ramSizeGb"] * 1024))
                 if product.get("locationChangeRequired"):
-                    row["places"] = [place for place in row["places"] if place != region]
+                    excluded.add((pid, region))
                 elif region not in row["places"]:
                     row["places"].append(region)
+        for pid, region in excluded:
+            row = result[pid]
+            row["places"] = [place for place in row["places"] if place != region]
         return [row for row in result.values() if row["places"]]
+
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        orders = self.credentials.get("orders", [])
+        if name not in orders:
+            self.credentials = dict(self.credentials, orders=orders + [name])
+            send(token=self.credentials)
+        elif not found:
+            raise Error("refused", CHECK_ORDER)
 
     def create(self, name, offer, place, user_data="", ssh_key="", image=None):
         found = self._existing(name)
         if found:
+            send(say="Instance %s already exists. Checking whether it runs." % found["id"])
             self._await_ready(found["id"])
             return found
+        self.order_error = None
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
         body = {"displayName": name, "productId": offer, "region": place, "period": 1}
@@ -408,6 +460,7 @@ class Contabo:
             body["userData"] = user_data
         if ssh_key:
             body["sshKeys"] = [int(number(ssh_key))]
+        self._remember(name, False)
         server = unique(self._api("POST", COLLECTION, body)["data"])
         sid = number(server["instanceId"])
         send(say="Instance %s is ordered. Waiting until it runs." % sid)
@@ -423,6 +476,7 @@ class Contabo:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -435,11 +489,14 @@ def main():
             client._check_login()
         send(ok=getattr(client, method)(**args))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete reply from the API. Check the server before retrying."})
+        kind, message = "away", "No complete reply from the API. Check the server before retrying."
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the API response."})
+        kind, message = "refused", "Check the question and the API response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":

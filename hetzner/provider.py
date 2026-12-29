@@ -2,6 +2,7 @@
 """Hetzner Cloud hosting provider. One question per process."""
 import contextlib
 import decimal
+from datetime import datetime, timezone
 import email.utils
 import http.client
 import ipaddress
@@ -19,6 +20,17 @@ COLLECTION = "/servers"
 TASK_TIMEOUT = 900
 GRACE_SECONDS = 60
 POLL_SECONDS = 2
+
+CHECK_ORDER = "Check the Hetzner Cloud Console for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
 
 
 class Error(Exception):
@@ -49,6 +61,8 @@ def timeout(*_):
 
 def same_address(value):
     """One spelling for one address. Anything else stays as it is."""
+    if not isinstance(value, str):
+        return value
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
@@ -70,6 +84,7 @@ def retry_delay(headers, attempt):
 
 class Hetzner:
     def __init__(self, token, api=None):
+        self.login = token
         self.base = (api or BASE).rstrip("/")
         self.deadline = time.monotonic() + TASK_TIMEOUT
         self.access = token.get("token")
@@ -185,21 +200,24 @@ class Hetzner:
     def _arch(self, plan):
         return {"x86": "AMD64", "arm": "ARM64"}.get(plan["architecture"])
 
-    def _describe(self, record):
-        sid = number(record["id"])
-        net = record["public_net"]
+    def _addresses(self, record):
+        net = record.get("public_net") or {}
         ips = [(net.get("ipv4") or {}).get("ip")]
         network = (net.get("ipv6") or {}).get("ip")
-        if network:
+        if isinstance(network, str) and network:
             # The record holds the server's /64, not an address. Hetzner's images take the first one in it.
             network = ipaddress.IPv6Interface(network)
             ips.append(str(network.network.network_address + 1 if network.network.prefixlen < 128 else network.ip))
-        for network in record.get("private_net", []):
+        for network in record.get("private_net") or []:
             ips.append(network.get("ip"))
             ips.extend(network.get("alias_ips") or [])
+        return [ip for ip in ips if ip]
+
+    def _describe(self, record):
+        sid = number(record["id"])
         plan = record["server_type"]
         size = record.get("primary_disk_size", plan["disk"])
-        return {"id": sid, "name": record["name"], "addresses": [ip for ip in ips if ip],
+        return {"id": sid, "name": record["name"], "addresses": self._addresses(record),
                 "state": self._state(record), "arch": self._arch(plan), "memory_mb": int(plan["memory"] * 1024),
                 "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("created"), size]}],
                 "raw": record}
@@ -230,9 +248,14 @@ class Hetzner:
     def _existing(self, name):
         if not isinstance(name, str) or not name.strip() or name.strip() != name:
             raise Error("refused", "Give a server name without surrounding spaces.")
+        self.order_error = CHECK_ORDER
         # Finish the entire lookup before sending a single billable request.
-        matches = [number(record["id"]) for record in self._list(COLLECTION) if name == record["name"]]
+        records = list(self._list(COLLECTION))
+        if len({number(r["id"]) for r in records}) != len(records):
+            raise Error("away", CHECK_ORDER)
+        matches = [number(record["id"]) for record in records if name == record["name"]]
         if matches:
+            self._remember(name, True)
             return {"id": unique(matches), "name": name}
 
     def state(self, id):
@@ -250,7 +273,16 @@ class Hetzner:
             raise Error("refused", "The Hetzner action failed.")
 
     def _await_ready(self, id):
-        while self.state(id) in ("initializing", "starting"):
+        while True:
+            row = self._get(id)
+            if not row.get("locked") and row["status"] not in ("initializing", "starting"):
+                if row["status"] != "running":
+                    self.order_error = None
+                    raise Error("refused", "Server %s is not running, so check it in the Hetzner Cloud Console." % id)
+                if not has_address(self._addresses(row)):
+                    self.order_error = None
+                    raise Error("busy", "Server %s is running without an IP address, so check networking in the Hetzner Cloud Console." % id)
+                return
             self._pause(POLL_SECONDS)
 
     def _action(self, id, action, body=None):
@@ -388,11 +420,14 @@ class Hetzner:
         # A new server gets an IPv4 address, which Hetzner bills separately. The price here has both.
         ipv4 = {p["location"]: decimal.Decimal(p["price_monthly"]["gross"])
                 for kind in self._api("GET", "/pricing")["pricing"]["primary_ips"] if kind["type"] == "ipv4" for p in kind["prices"]}
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = datetime.now(timezone.utc)
         result = []
         for plan in self._list("/server_types"):
-            places = [loc["name"] for loc in plan["locations"]
-                      if loc["available"] and (loc.get("deprecation") or {}).get("unavailable_after", "9") > now]
+            places = []
+            for loc in plan["locations"]:
+                end = (loc.get("deprecation") or {}).get("unavailable_after")
+                if loc["available"] and (end is None or datetime.fromisoformat(end) > now):
+                    places.append(loc["name"])
             prices = {p["location"]: str(decimal.Decimal(p["price_monthly"]["gross"]) + ipv4[p["location"]])
                       for p in plan["prices"] if p["location"] in places and p["location"] in ipv4}
             if places:
@@ -401,11 +436,23 @@ class Hetzner:
                                "arch": self._arch(plan), "places": places})
         return result
 
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        orders = self.login.get("orders", [])
+        if name not in orders:
+            self.login = dict(self.login, orders=orders + [name])
+            send(token=self.login)
+        elif not found:
+            raise Error("refused", CHECK_ORDER)
+
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24.04"):
         found = self._existing(name)
         if found:
+            send(say="Server %s already exists. Checking whether it runs." % found["id"])
             self._await_ready(found["id"])
             return found
+        self.order_error = None
         if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
             raise Error("refused", "Choose an offer and a place.")
         body = {"name": name, "server_type": offer, "location": place, "image": image}
@@ -413,12 +460,14 @@ class Hetzner:
             body["user_data"] = user_data
         if ssh_key:
             body["ssh_keys"] = [str(ssh_key)]
+        self._remember(name, False)
         reply = self._api("POST", COLLECTION, body)
         sid = number(reply["server"]["id"])
         send(say="Server %s is ordered. Waiting until it runs." % sid)
         # The power-on that follows the creation is an action of its own.
-        for action in [reply["action"], *(reply.get("next_actions") or [])]:
-            self._wait(action)
+        for action in [reply.get("action"), *(reply.get("next_actions") or [])]:
+            if action is not None:
+                self._wait(action)
         self._await_ready(sid)
         return {"id": sid, "name": reply["server"]["name"]}
 
@@ -429,6 +478,7 @@ class Hetzner:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -441,11 +491,14 @@ def main():
             client._token()
         send(ok=getattr(client, method)(**args))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete reply from the API. Check the server before retrying."})
+        kind, message = "away", "No complete reply from the API. Check the server before retrying."
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the API response."})
+        kind, message = "refused", "Check the question and the API response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":

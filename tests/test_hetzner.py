@@ -2,7 +2,7 @@ import unittest
 from unittest import mock
 
 from hetzner import provider
-from tests.hosting import API, Hosting, IP, V6, ECHO, CREATE
+from tests.hosting import API, Hosting, Locking, IP, V6, ECHO, CREATE
 
 SERVERS = "/v1/servers"
 SERVER = SERVERS + "/7"
@@ -86,7 +86,7 @@ class HetznerAPI(API):
         return 404, None
 
 
-class TestHetzner(Hosting, unittest.TestCase):
+class TestHetzner(Hosting, Locking, unittest.TestCase):
     provider, client, stub = provider, provider.Hetzner, HetznerAPI
 
     def test_public_isos_only(self):
@@ -172,3 +172,18 @@ class TestHetzner(Hosting, unittest.TestCase):
                 self.client(self.token, self.url).delete("7")
         self.assertEqual(failure.exception.kind, "away")
         self.assertEqual(self.api.paths(), [("DELETE", SERVER), ("GET", self.api.tasks)])
+
+    def test_missing_create_action_still_checks_next_actions(self):
+        for name, fields in (("absent", {}), ("null", {"action": None})):
+            def created(row):
+                return 201, dict(fields, server=row, next_actions=[None, {"id": 88, "status": "running"}])
+
+            with self.subTest(name=name), mock.patch.object(self.api, "created", side_effect=created):
+                self.ok("create", **dict(CREATE, name=name))
+                self.assertEqual(self.api.paths()[-2:], [("GET", self.api.tasks), ("GET", SERVERS + "/9")])
+                self.api.records.pop()
+
+    def test_deprecation_deadlines(self):
+        for deadline in (None, "2099-12-31T23:59:59+02:00"):
+            with mock.patch.dict(PLAN["locations"][0], deprecation={"unavailable_after": deadline}):
+                self.assertEqual(self.ok("offers"), self.api.offers)

@@ -146,23 +146,49 @@ def calls(function):
             and isinstance(c.func.value, ast.Name) and c.func.value.id == "self"}
 
 
+def waits(body, methods, seen):
+    """Check direct waits and unconditional helpers on the simple paths used by providers."""
+    for stmt in body:
+        if isinstance(stmt, ast.Raise):
+            return True
+        if isinstance(stmt, ast.If):
+            left = waits(stmt.body, methods, seen)
+            right = waits(stmt.orelse, methods, seen)
+            if left is False or right is False:
+                return False
+            if left and right:
+                return True
+            continue
+        if isinstance(stmt, (ast.Expr, ast.Assign, ast.Return)):
+            call = stmt.value
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"):
+                name = call.func.attr
+                if name in methods and name not in seen and (name.startswith(("_wait", "_await"))
+                        or waits(methods[name].body, methods, seen | {name})):
+                    return True
+        if any(isinstance(n, ast.Return) for n in ast.walk(stmt)):
+            return False
+    return None  # Falls through to the next statement without waiting.
+
+
 def habits(tree):
-    """What every cloud has in common. A program without methods of these names answers for itself."""
-    methods = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    if "create" in methods:
-        # An order is accepted long before there is a server. The wait can be in a method that create calls.
-        seen, todo = set(), ["create"]
-        while todo:
-            name = todo.pop()
-            if name in methods and name not in seen:
-                seen.add(name)
-                todo.extend(calls(methods[name]))
-        need(any(name.startswith(("_wait", "_await")) for name in seen), "create returns before the server is there: call a _wait or _await method")
-    if "find" in methods:
-        # A fleet records the ID. A name can change or be given twice.
-        first = min((node for node in ast.walk(methods["find"]) if isinstance(node, ast.If)), key=lambda node: node.lineno, default=None)
-        found = first and any(isinstance(node, ast.Return) and node.value and "server" in calls(node.value) for node in first.body)
-        need(found, "find looks for a server's ID first: return self.server(...) for it")
+    for scope in ast.walk(tree):
+        if not isinstance(scope, (ast.Module, ast.ClassDef)):
+            continue
+        methods = {}
+        for node in scope.body:
+            if isinstance(node, ast.FunctionDef):
+                need(node.name not in methods, "duplicate method " + node.name)
+                methods[node.name] = node
+        if "create" in methods:
+            need(waits(methods["create"].body, methods, {"create"}),
+                 "create returns before the server is there: call a _wait or _await method")
+        if "find" in methods:
+            # A fleet records the ID. A name can change or be given twice.
+            first = min((node for node in ast.walk(methods["find"]) if isinstance(node, ast.If)), key=lambda node: node.lineno, default=None)
+            found = first and any(isinstance(node, ast.Return) and node.value and "server" in calls(node.value) for node in first.body)
+            need(found, "find looks for a server's ID first: return self.server(...) for it")
 
 
 def folder(path):
@@ -198,6 +224,8 @@ if __name__ == "__main__":
     else:
         for path in sorted(ROOT.iterdir()):
             if path.is_dir() and not path.name.startswith(".") and path.name not in ("tests", "__pycache__"):
+                if path.name == "_given" and all(f.suffix == ".md" for f in path.iterdir()):
+                    continue
                 try:
                     folder(path)
                 except (ValueError, OSError, SyntaxError, subprocess.TimeoutExpired) as e:

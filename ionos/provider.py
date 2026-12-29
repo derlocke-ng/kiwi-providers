@@ -18,6 +18,17 @@ UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 TIMEOUT = 900
 PAGE = 100
 
+CHECK_ORDER = "Check the IONOS Cloud Console for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
+
 
 class Error(Exception):
     def __init__(self, kind, message):
@@ -52,6 +63,8 @@ def uuid(value):
 
 def same_address(value):
     """One spelling for one address. Anything else stays as it is."""
+    if not isinstance(value, str):
+        return value
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
@@ -82,6 +95,7 @@ def architecture(family):
 
 class Ionos:
     def __init__(self, credentials, api=None):
+        self.login = credentials
         token, user, password = (credentials.get(k, "") for k in ("token", "user", "password"))
         if not all(isinstance(v, str) for v in (token, user, password)):
             raise Error("sign-in", "Check the login fields.")
@@ -129,7 +143,7 @@ class Ionos:
             with conn.getresponse() as r:
                 return r.status, r.headers, r.read() if r.status < 300 else b""
 
-    def _call(self, method, path, body=None):
+    def _call(self, method, path, body=None, *, order=False):
         for attempt in range(4):
             status, headers, raw = self._http(method, path, body)
             if method == "GET" and (status == 429 or 500 <= status < 600) and attempt < 3:
@@ -143,11 +157,13 @@ class Ionos:
             if method != "GET":
                 if status != 202:
                     raise Error("away", "IONOS did not confirm a queued request.")
-                self._wait(headers.get("Location"))
+                if not order:
+                    self._wait(headers.get("Location"))
             elif status != 200:
                 raise Error("away", "IONOS did not return the resource.")
             try:
-                return json.loads(raw) if raw else None
+                result = json.loads(raw) if raw else None
+                return (result, headers.get("Location")) if order else result
             except ValueError:
                 raise Error("away", "IONOS returned unreadable JSON.")
 
@@ -303,6 +319,16 @@ class Ionos:
                          "disk_gb": p["storageSize"], "price": None, "arch": None, "places": places})
         return rows
 
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        orders = self.login.get("orders", [])
+        if name not in orders:
+            self.login = dict(self.login, orders=orders + [name])
+            send(token=self.login)
+        elif not found:
+            raise Error("refused", CHECK_ORDER)
+
     def create(self, name, offer, place, user_data="", ssh_key="", image=""):
         dc, template = uuid(place), uuid(offer)
         if not isinstance(name, str) or not name.strip():
@@ -317,19 +343,37 @@ class Ionos:
         if user_data:
             volume["userData"] = base64.b64encode(user_data.encode()).decode()
         path = "/datacenters/%s/servers" % dc
+        self.order_error = CHECK_ORDER
         matches = [r for r in self._items(path) if r["properties"].get("name") == name]
+        self._remember(name, bool(matches))
         if len(matches) > 1:
-            raise Error("refused", "Multiple servers have that name in this datacenter.")
+            raise Error("refused", CHECK_ORDER)
         if matches:
             record = matches[0]
-            # An order whose answer was lost may still be under way.
-            while record.get("metadata", {}).get("state") == "BUSY":
-                self._pause()
-                record = self._record(dc + "/" + uuid(record["id"]))
         else:
-            record = self._call("POST", path, {"properties": {"name": name, "templateUuid": template, "type": "CUBE"},
-                                               "entities": {"volumes": {"items": [{"properties": volume}]}}})
-        return {"id": dc + "/" + uuid(record["id"])}
+            body = {"properties": {"name": name, "templateUuid": template, "type": "CUBE"},
+                    "entities": {"volumes": {"items": [{"properties": volume}]}}}
+            record, location = self._call("POST", path, body, order=True)
+        sid = dc + "/" + uuid(record["id"])
+        send(say="Server %s is ordered. Checking whether it runs." % sid)
+        if not matches:
+            self._wait(location)
+        self._await_ready(sid)
+        return {"id": sid}
+
+    def _await_ready(self, id):
+        while True:
+            record = self._record(id)
+            state = (record.get("metadata") or {}).get("state")
+            if state != "BUSY":
+                break
+            self._pause()
+        if state != "AVAILABLE" or record["properties"].get("vmState") != "RUNNING":
+            self.order_error = None
+            raise Error("refused", "The server is not available and running, so check its state in the IONOS Cloud Console.")
+        if not has_address(self._addresses(id)):
+            self.order_error = None
+            raise Error("busy", "The server runs without an IP address, so check its network cards in the IONOS Cloud Console.")
 
     def delete(self, id):
         left = [uuid(v["id"]) for v in self._items(server_path(id) + "/volumes") if v["properties"].get("type") != "DAS"]
@@ -339,6 +383,7 @@ class Ionos:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -348,11 +393,14 @@ def main():
         client = Ionos(args if login else q.get("token", {}), q.get("api"))
         send(ok=getattr(client, method)(**({} if login else args)))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete answer from IONOS."})
+        kind, message = "away", "No complete answer from IONOS."
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the IONOS response."})
+        kind, message = "refused", "Check the question and the IONOS response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":
