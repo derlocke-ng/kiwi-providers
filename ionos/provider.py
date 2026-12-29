@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""IONOS Cloud API v6. Each invocation handles one Kiwi question."""
+import base64
+import contextlib
+import email.utils
+import http.client
+import json
+import re
+import signal
+import ssl
+import sys
+import time
+import urllib.parse
+
+BASE = "https://api.ionos.com/cloudapi/v6"
+UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+TIMEOUT = 900
+PAGE = 100
+
+
+class Error(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def send(**line):
+    print(json.dumps(line), flush=True)
+
+
+def expired(*_):
+    raise Error("away", "The IONOS request timed out.")
+
+
+def delay(value, attempt):
+    if value:
+        if value.isdecimal():
+            return int(value)
+        try:
+            return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 2 ** attempt
+
+
+def uuid(value):
+    if not isinstance(value, str) or not UUID.fullmatch(value):
+        raise Error("refused", "Use an IONOS UUID.")
+    return value.lower()
+
+
+def server_path(id):
+    dc, sep, server = id.partition("/")
+    if not sep:
+        raise Error("refused", "Use DATACENTER/SERVER as the server ID.")
+    return "/datacenters/%s/servers/%s" % (uuid(dc), uuid(server))
+
+
+def state_of(record):
+    state = record["properties"]["vmState"]
+    return {"RUNNING": "on", "SHUTOFF": "off"}.get(state, state)
+
+
+def architecture(family):
+    family = (family or "").upper()
+    if family.startswith(("INTEL_", "AMD_")) or family in ("AMD64", "X86_64"):
+        return "AMD64"
+    if family in ("ARM64", "AARCH64"):
+        return "ARM64"
+    return None
+
+
+class Ionos:
+    def __init__(self, credentials, api=None):
+        token, user, password = (credentials.get(k, "") for k in ("token", "user", "password"))
+        if not all(isinstance(v, str) for v in (token, user, password)):
+            raise Error("sign-in", "Check the login fields.")
+        if token and not user and not password and token.isascii() and token.isprintable():
+            self.auth = "Bearer " + token
+            self.credentials = {"token": token}
+        elif user and password and not token and ":" not in user:
+            pair = base64.b64encode((user + ":" + password).encode()).decode()
+            self.auth = "Basic " + pair
+            self.credentials = {"user": user, "password": password}
+        else:
+            raise Error("sign-in", "Use either a token or a user and password.")
+        self.secret = token or password
+        self.base = urllib.parse.urlsplit(api or BASE)
+        u = self.base
+        if (u.username is not None or u.query or u.fragment or u.scheme not in ("http", "https")
+                or (api and api != BASE and u.hostname not in ("127.0.0.1", "::1", "localhost"))
+                or u.path.rstrip("/") not in ("", "/cloudapi/v6")):
+            raise Error("refused", "Check the Cloud API address.")
+        self.deadline = time.monotonic() + TIMEOUT
+
+    def _pause(self, seconds=2):
+        if time.monotonic() + seconds >= self.deadline:
+            expired()
+        time.sleep(seconds)
+
+    def _http(self, method, path, body):
+        u = self.base
+        seconds = min(30, self.deadline - time.monotonic())
+        if seconds <= 0:
+            expired()
+        if u.scheme == "https":
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs()
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=seconds, context=context)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=seconds)
+        headers = {"Authorization": self.auth, "Accept": "application/json"}
+        if method != "GET":
+            headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode() if body is not None else None
+        with contextlib.closing(conn):
+            conn.request(method, "/cloudapi/v6" + path, data, headers)
+            with conn.getresponse() as r:
+                return r.status, r.headers, r.read() if r.status < 300 else b""
+
+    def _call(self, method, path, body=None):
+        for attempt in range(4):
+            status, headers, raw = self._http(method, path, body)
+            if method == "GET" and (status == 429 or 500 <= status < 600) and attempt < 3:
+                self._pause(delay(headers.get("Retry-After"), attempt))
+                continue
+            if status >= 300:
+                kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
+                if status >= 500 or status == 408:
+                    kind = "away"
+                raise Error(kind, "IONOS declined the request (HTTP %d)." % status)
+            if method != "GET":
+                if status != 202:
+                    raise Error("away", "IONOS did not confirm a queued request.")
+                self._wait(headers.get("Location"))
+            elif status != 200:
+                raise Error("away", "IONOS did not return the resource.")
+            try:
+                return json.loads(raw) if raw else None
+            except ValueError:
+                raise Error("away", "IONOS returned unreadable JSON.")
+
+    def _wait(self, location):
+        # Use only the request ID. Never follow a server-supplied URL.
+        if not location:
+            raise Error("away", "IONOS omitted the request status address.")
+        u = urllib.parse.urlsplit(location)
+        match = re.fullmatch(r"/cloudapi/v6(/requests/([a-zA-Z0-9_-]+)/status)", u.path)
+        if (not match or u.query or u.fragment or self.secret in match[2]
+                or (u.scheme or u.netloc) and (u.scheme, u.netloc) != (self.base.scheme, self.base.netloc)):
+            raise Error("refused", "Invalid IONOS request status address.")
+        send(say="Waiting for IONOS.")
+        while True:
+            metadata = self._call("GET", match[1])["metadata"]
+            status = metadata["status"]
+            if any(target.get("status") == "FAILED" for target in metadata.get("targets") or []):
+                raise Error("refused", "An IONOS request target failed.")
+            if status == "DONE":
+                return
+            if status not in ("QUEUED", "RUNNING"):
+                raise Error("refused", "The IONOS request failed.")
+            self._pause()
+
+    def _items(self, path):
+        # Rebuild offsets locally. Neither href nor a pagination link gets the login.
+        offset, seen = 0, set()
+        while True:
+            page = self._call("GET", path + "?depth=1&offset=%d&limit=%d" % (offset, PAGE))
+            items = page["items"]
+            if not isinstance(items, list) or page.get("offset", offset) != offset:
+                raise Error("away", "Invalid IONOS page.")
+            for item in items:
+                key = uuid(item["id"])
+                if key in seen:
+                    raise Error("away", "IONOS repeated an item while paging.")
+                seen.add(key)
+                yield item
+            if "_links" in page:
+                if not page["_links"].get("next"):
+                    return
+            elif len(items) < page.get("limit", PAGE):
+                return
+            if not items:
+                raise Error("away", "IONOS returned an empty intermediate page.")
+            offset += len(items)
+
+    def account(self):
+        result = self._call("GET", "/datacenters?limit=1")
+        if not isinstance(result["items"], list):
+            raise Error("away", "Cannot verify the IONOS account.")
+        return {"name": self.credentials.get("user", "IONOS Cloud (token)")}
+
+    def sign_in(self):
+        self.account()
+        return {"token": self.credentials}
+
+    def _records(self):
+        for dc in self._items("/datacenters"):
+            place = uuid(dc["id"])
+            for record in self._items("/datacenters/%s/servers" % place):
+                yield place + "/" + uuid(record["id"]), record["properties"]
+
+    def servers(self):
+        return [{"id": sid, "name": p.get("name") or sid, "address": "",
+                 "label": " · ".join(filter(None, (p.get("name"), sid)))} for sid, p in self._records()]
+
+    def _record(self, id):
+        path = server_path(id)
+        record = self._call("GET", path)
+        if uuid(record["id"]) != id.lower().split("/")[1]:
+            raise Error("away", "IONOS returned a different server.")
+        return record
+
+    def server(self, id):
+        record = self._record(id)
+        p = record["properties"]
+        disks = [{"key": uuid(v["id"]), "name": v["properties"].get("name") or v["id"],
+                  "size_gb": v["properties"]["size"]} for v in self._items(server_path(id) + "/volumes")]
+        return {"id": id.lower(), "name": p.get("name") or id, "addresses": [], "state": state_of(record),
+                "memory_mb": p.get("ram"), "arch": architecture(p.get("cpuFamily")), "disks": disks, "raw": record}
+
+    def find(self, word):
+        if "/" in word:
+            return self.server(word)
+        matches = [sid for sid, p in self._records() if word and word in (p.get("name"), p.get("hostname"))]
+        if len(matches) != 1:
+            raise Error("not-found", "No unique IONOS server matched.")
+        return self.server(matches[0])
+
+    def state(self, id):
+        return state_of(self._record(id))
+
+    def _available(self, id):
+        record = self._record(id)
+        if record.get("metadata", {}).get("state", "AVAILABLE") != "AVAILABLE":
+            raise Error("busy", "The IONOS server is busy.")
+        return record
+
+    def power(self, id, on):
+        if not isinstance(on, bool):
+            raise Error("refused", "Specify true or false for power.")
+        current = state_of(self._available(id))
+        wanted = "on" if on else "off"
+        if current == wanted:
+            return
+        if current not in ("on", "off"):
+            raise Error("busy", "The server is between power states.")
+        self._call("POST", server_path(id) + ("/start" if on else "/stop"))
+        while True:
+            state = self.state(id)
+            if state == wanted:
+                return
+            if state == "CRASHED":
+                raise Error("refused", "The server crashed during the power change.")
+            self._pause()
+
+    def boot_order(self, id, order):
+        if order not in (["HDD"], ["CDROM"], ["HDD", "CDROM"], ["CDROM", "HDD"]):
+            raise Error("refused", "Select HDD or CDROM as the first boot device.")
+        props = self._available(id)["properties"]
+        path = server_path(id)
+        field, suffix = ("bootVolume", "/volumes") if order[0] == "HDD" else ("bootCdrom", "/cdroms")
+        devices = [uuid(item["id"]) for item in self._items(path + suffix)]
+        preferred = (props.get(field) or {}).get("id")
+        if preferred not in devices:
+            if len(devices) != 1:
+                raise Error("refused", "Choose a unique boot device at IONOS first.")
+            preferred = devices[0]
+        self._call("PATCH", path, {field: {"id": preferred}})
+
+    def offers(self):
+        places = [uuid(dc["id"]) for dc in self._items("/datacenters")]
+        rows = []
+        for template in self._call("GET", "/templates?depth=1")["items"]:
+            p = template["properties"]
+            rows.append({"id": uuid(template["id"]), "title": p["name"], "memory_mb": p["ram"],
+                         "disk_gb": p["storageSize"], "price": None, "arch": None, "places": places})
+        return rows
+
+    def create(self, name, offer, place, user_data="", ssh_key=""):
+        dc, template = uuid(place), uuid(offer)
+        if not isinstance(name, str) or not name.strip() or user_data or ssh_key:
+            raise Error("refused", "Supply a name. Template creation cannot set user data or SSH keys.")
+        path = "/datacenters/%s/servers" % dc
+        matches = [r for r in self._items(path) if r["properties"].get("name") == name]
+        if len(matches) > 1:
+            raise Error("refused", "Multiple servers have that name in this datacenter.")
+        if matches:
+            record = matches[0]
+        else:
+            record = self._call("POST", path, {"properties": {"name": name, "templateUuid": template}})
+        return {"id": dc + "/" + uuid(record["id"])}
+
+    def delete(self, id):
+        self._call("DELETE", server_path(id) + "?deleteVolumes=false")
+
+
+def main():
+    try:
+        q = json.loads(sys.stdin.readline())
+        method, args = q["do"], q.get("args", {})
+        if method.startswith("_") or method not in vars(Ionos):
+            raise Error("not-able", "This IONOS operation is unavailable.")
+        login = method == "sign_in"
+        client = Ionos(args if login else q.get("token", {}), q.get("api"))
+        send(ok=getattr(client, method)(**({} if login else args)))
+    except Error as e:
+        send(error={"kind": e.kind, "text": str(e)})
+    except (OSError, http.client.HTTPException):
+        send(error={"kind": "away", "text": "No complete answer from IONOS."})
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        send(error={"kind": "refused", "text": "Check the question and the IONOS response."})
+
+
+if __name__ == "__main__":
+    if hasattr(signal, "alarm"):
+        signal.signal(signal.SIGALRM, expired)
+        signal.alarm(TIMEOUT)
+    main()

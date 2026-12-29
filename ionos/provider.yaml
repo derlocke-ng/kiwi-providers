@@ -1,0 +1,9 @@
+name: ionos
+title: IONOS Cloud
+version: 0.1.0
+kind: hosting
+status: untested
+sign_in: keys
+fields: [{"key": "token", "title": "API token", "secret": true, "help": "Use a Cloud API bearer token. Leave empty when using user and password."}, {"key": "user", "title": "User", "secret": false, "help": "Cloud account login. Leave empty when using a token."}, {"key": "password", "title": "Password", "secret": true, "help": "Cloud account password. Leave empty when using a token."}]
+can: [servers, power, create]
+api: https://api.ionos.com/cloudapi/v6

@@ -2,7 +2,7 @@ name: netcup
 title: netcup
 version: 1.0.0
 kind: hosting
-status: ready
+status: untested
 sign_in: code
 fields: []
 can: [servers, disks, power, media, snapshots, rescue]

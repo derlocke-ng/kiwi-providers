@@ -2,15 +2,18 @@
 
 These are plug-ins for kiwi-server. Each folder is one place outside your network that Kiwi can work with: rented servers (`hosting`), storage for backups (`storage`), or virtual and real machines of your own (`machines`).
 
-kiwi-server ships with the plug-ins that were reviewed for its release. It never loads one from elsewhere.
+**kiwi-server does not use this repository yet.** It has netcup built in today. The step that lets it load these folders comes next. From then on it ships with the plug-ins that were reviewed for its release and never loads one from elsewhere.
+
+*Untested* means: written from the provider's official API description and tested against a local stand-in, never against a real account. Do you have an account at one of them? Tell us in an issue what worked and what did not, without tokens or addresses.
 
 | Provider | State | What you can do |
 |---|---|---|
-| [netcup](netcup/) | Ready | Find a rented server. Inspect or format a disk. Change power and boot order. Upload and attach install media. Use snapshots and rescue. |
+| [netcup](netcup/) | Untested | The same calls as kiwi-server's own. Find a rented server. Inspect or format a disk. Change power and boot order. Upload and attach install media. Use snapshots and rescue. |
 | [Hetzner Cloud](hetzner/) | Untested | Find, rent or delete a server. Change power. Attach public ISOs. Use snapshots and rescue. |
 | [DigitalOcean](digitalocean/) | Untested | Find, rent or delete a Droplet. Change power. Use snapshots. |
 | [Contabo](contabo/) | Untested | Find, rent or cancel an instance. Change power. Use snapshots and rescue. |
-| [Amazon EC2](aws/) | Planned | No program yet. |
+| [Amazon EC2](aws/) | Untested | Find, rent or terminate an instance. Change power. Take and restore root disk snapshots. |
+| [IONOS Cloud](ionos/) | Untested | Find a server in a datacenter. Change power and boot device. Rent a server from a template or delete it. |
 
 Rent the server at netcup first. The plug-in cannot create it. It uses the [Server Control Panel API](https://www.servercontrolpanel.de/scp-core/api/v1/openapi). For an upload, SCP gives it a signed address for one PUT. Only the image goes there.
 

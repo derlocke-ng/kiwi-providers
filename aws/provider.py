@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""Amazon EC2 and STS Query APIs. No SDK, profiles or credential discovery."""
+import base64
+import contextlib
+import email.utils
+import hashlib
+import hmac
+import http.client
+import json
+import re
+import signal
+import ssl
+import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+TIMEOUT = 900
+GRACE = 120
+INSTANCE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+AMI = re.compile(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+# The intersection of the regional EC2 and STS endpoint lists in provider.yaml.
+REGIONS = """
+af-south-1 ap-east-1 ap-east-2 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-south-1 ap-south-2
+ap-southeast-1 ap-southeast-2 ap-southeast-3 ap-southeast-4 ap-southeast-5 ap-southeast-6 ap-southeast-7
+ca-central-1 ca-west-1 eu-central-1 eu-central-2 eu-north-1 eu-south-1 eu-south-2 eu-west-1 eu-west-2
+eu-west-3 il-central-1 me-central-1 me-south-1 mx-central-1 sa-east-1 sa-west-1 us-east-1 us-east-2
+us-gov-east-1 us-gov-west-1 us-west-1 us-west-2
+""".split()
+
+
+class Error(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def send(**line):
+    print(json.dumps(line), flush=True)
+
+
+def expired(*_):
+    raise Error("away", "The AWS request timed out.")
+
+
+def delay(value, attempt):
+    if value:
+        if value.isdecimal():
+            return int(value)
+        try:
+            return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 2 ** attempt
+
+
+def sign(key_id, secret, region, service, headers, body, method="POST", path="/", query=""):
+    """SigV4 Authorization for the exact body, canonical path and query sent on the wire."""
+    fields = {k.lower(): " ".join(v.split()) for k, v in headers.items()}
+    stamp = fields["x-amz-date"]
+    names = ";".join(sorted(fields))
+    lines = "".join("%s:%s\n" % (k, fields[k]) for k in sorted(fields))
+    canonical = "\n".join((method, path, query, lines, names, hashlib.sha256(body).hexdigest()))
+    parts = (stamp[:8], region, service, "aws4_request")
+    scope = "/".join(parts)
+    message = "\n".join(("AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()))
+    key = ("AWS4" + secret).encode()
+    for part in parts:
+        key = hmac.digest(key, part.encode(), "sha256")
+    signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+    return "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (key_id, scope, names, signature)
+
+
+class NoDTD(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise Error("away", "AWS returned an unexpected XML document type.")
+
+
+def parse(data):
+    try:
+        root = ET.fromstring(data, parser=ET.XMLParser(target=NoDTD()))
+    except (ET.ParseError, LookupError, ValueError):
+        raise Error("away", "AWS returned unreadable XML.")
+    for node in root.iter():
+        node.tag = node.tag.rsplit("}", 1)[-1]
+    return root
+
+
+def record(node):
+    """Keep Query's named fields and its ordered arrays of item elements."""
+    if not len(node):
+        return node.text or ""
+    if node[0].tag == "item":
+        return [record(child) for child in node]
+    return {child.tag: record(child) for child in node}
+
+
+def required(node, path):
+    value = node.findtext(path)
+    if not value:
+        raise Error("away", "AWS omitted a required result.")
+    return value
+
+
+def items(node, name):
+    # Missing inventory must never be treated as an empty name search before RunInstances.
+    groups = node.findall(name)
+    if len(groups) != 1 or (groups[0].text or "").strip() or any(child.tag != "item" for child in groups[0]):
+        raise Error("away", "AWS returned an incomplete list.")
+    return list(groups[0])
+
+
+def error_kind(status, code):
+    code = code.removeprefix("Client.")
+    if status == 401 or code in ("AuthFailure", "InvalidClientTokenId", "SignatureDoesNotMatch",
+                                 "ExpiredToken", "InvalidToken", "RequestExpired", "UnrecognizedClientException"):
+        return "sign-in"
+    if status == 404 or code.endswith(".NotFound"):
+        return "not-found"
+    if status in (409, 429) or code in ("IncorrectInstanceState", "IncorrectState", "RequestLimitExceeded",
+                                       "Throttling", "VolumeInUse", "SnapshotInUse"):
+        return "busy"
+    return "away" if status >= 500 or status == 408 else "refused"
+
+
+def instance_id(value):
+    if not isinstance(value, str) or not INSTANCE.fullmatch(value):
+        raise Error("refused", "Use an EC2 instance ID.")
+    return value
+
+
+def tag(node, key):
+    return next((t.findtext("value") for t in node.findall("tagSet/item") if t.findtext("key") == key), None)
+
+
+def tags(resource, pairs):
+    params = {"TagSpecification.1.ResourceType": resource}
+    for i, (key, value) in enumerate(pairs, 1):
+        params["TagSpecification.1.Tag.%d.Key" % i] = key
+        params["TagSpecification.1.Tag.%d.Value" % i] = value
+    return params
+
+
+def addresses(item):
+    result = []
+    for path in ("ipAddress", "privateIpAddress", "ipv6Address",
+                 "networkInterfaceSet/item/privateIpAddressesSet/item/association/publicIp",
+                 "networkInterfaceSet/item/privateIpAddressesSet/item/privateIpAddress",
+                 "networkInterfaceSet/item/ipv6AddressesSet/item/ipv6Address"):
+        for node in item.findall(path):
+            if node.text and node.text not in result:
+                result.append(node.text)
+    return result
+
+
+def state_of(item):
+    state = required(item, "instanceState/name")
+    return {"running": "on", "stopped": "off"}.get(state, state)
+
+
+def arch(value):
+    return {"x86_64": "AMD64", "arm64": "ARM64", "x86_64_mac": "AMD64", "arm64_mac": "ARM64"}.get(value)
+
+
+def root_volume(item):
+    device = item.findtext("rootDeviceName")
+    for mapping in item.findall("blockDeviceMapping/item"):
+        if device and mapping.findtext("deviceName") == device:
+            return mapping.findtext("ebs/volumeId")
+
+
+class EC2:
+    def __init__(self, credentials, api=None):
+        keys = ("region", "access_key_id", "secret_access_key", "session_token", "image_id")
+        self.credentials = {k: credentials[k] for k in keys if credentials.get(k)}
+        self.region = credentials.get("region")
+        if (self.region not in REGIONS or not credentials.get("secret_access_key")
+                or not re.fullmatch(r"[a-zA-Z0-9]+", credentials.get("access_key_id", ""))
+                or any(not isinstance(v, str) or not v.isascii() or not v.isprintable() for v in self.credentials.values())):
+            raise Error("sign-in", "Check the AWS keys and region.")
+        self.image = self.credentials.get("image_id")
+        if self.image and not AMI.fullmatch(self.image):
+            raise Error("refused", "Supply a regional AMI ID or leave it empty.")
+        self.api = api
+        if api:
+            u = urllib.parse.urlsplit(api)
+            if (u.scheme not in ("http", "https") or u.hostname not in ("127.0.0.1", "::1", "localhost")
+                    or u.username is not None or u.query or u.fragment or u.path not in ("", "/")):
+                raise Error("refused", "The test address must be local.")
+        self.deadline = time.monotonic() + TIMEOUT
+
+    def _pause(self, seconds=3):
+        if time.monotonic() + seconds >= self.deadline:
+            expired()
+        time.sleep(seconds)
+
+    def _post(self, service, body):
+        u = urllib.parse.urlsplit(self.api or "https://%s.%s.amazonaws.com" % (service, self.region))
+        c = self.credentials
+        headers = {"Host": u.netloc, "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                   "X-Amz-Date": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}
+        if "session_token" in c:
+            headers["X-Amz-Security-Token"] = c["session_token"]
+        headers["Authorization"] = sign(c["access_key_id"], c["secret_access_key"], self.region, service, headers, body)
+        seconds = min(30, self.deadline - time.monotonic())
+        if seconds <= 0:
+            expired()
+        if u.scheme == "https":
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs()
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=seconds, context=context)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=seconds)
+        with contextlib.closing(conn):
+            conn.request("POST", "/", body, headers)
+            with conn.getresponse() as r:
+                return r.status, r.getheader("Retry-After"), r.read() if r.status < 500 and r.status != 429 else b""
+
+    def _query(self, action, **params):
+        identity = action == "GetCallerIdentity"
+        version = "2011-06-15" if identity else "2016-11-15"
+        body = urllib.parse.urlencode(dict(Action=action, Version=version, **params)).encode()
+        read = identity or action.startswith("Describe")
+        for attempt in range(4):
+            status, wait, data = self._post("sts" if identity else "ec2", body)
+            if read and (status == 429 or 500 <= status < 600) and attempt < 3:
+                self._pause(delay(wait, attempt))
+                continue
+            if status != 200:
+                code = ""
+                if data:
+                    with contextlib.suppress(Error):
+                        code = parse(data).findtext(".//Error/Code") or ""
+                kind = error_kind(status, code)
+                if identity and status == 403:
+                    kind = "sign-in"
+                raise Error(kind, "AWS declined the request (HTTP %d)." % status)
+            root = parse(data)
+            if root.tag != action + "Response":
+                raise Error("away", "Unexpected AWS response.")
+            return root
+
+    def _list(self, action, group, **params):
+        seen, rows = set(), []
+        while True:
+            page = self._query(action, **params)
+            rows.extend(items(page, group))
+            token = page.findtext("nextToken")
+            if not token:
+                return rows
+            if token in seen:
+                raise Error("away", "AWS repeated a page token.")
+            seen.add(token)
+            params["NextToken"] = token
+
+    def account(self):
+        root = self._query("GetCallerIdentity")
+        return {"id": required(root, "GetCallerIdentityResult/Account"),
+                "name": required(root, "GetCallerIdentityResult/Arn"),
+                "user_id": required(root, "GetCallerIdentityResult/UserId")}
+
+    def sign_in(self):
+        self.account()
+        return {"token": self.credentials}
+
+    def _instances(self, **params):
+        reservations = self._list("DescribeInstances", "reservationSet", **params)
+        return [i for r in reservations for i in items(r, "instancesSet")]
+
+    def _instance(self, id):
+        items = self._instances(**{"InstanceId.1": instance_id(id)})
+        if len(items) != 1 or items[0].findtext("instanceId") != id:
+            raise Error("not-found", "EC2 did not return this instance.")
+        return items[0]
+
+    def _live(self):
+        return [i for i in self._instances() if state_of(i) != "terminated"]
+
+    def servers(self):
+        rows = []
+        for item in self._live():
+            sid = instance_id(required(item, "instanceId"))
+            name = tag(item, "Name")
+            address = next(iter(addresses(item)), "")
+            rows.append({"id": sid, "name": name or sid, "address": address,
+                         "label": " · ".join(filter(None, (name, sid, address)))})
+        return rows
+
+    def find(self, word):
+        if INSTANCE.fullmatch(word):
+            return self.server(word)
+        matches = [i for i in self._live() if word and word in (tag(i, "Name"), i.findtext("dnsName"),
+                                                                i.findtext("privateDnsName"), *addresses(i))]
+        if len(matches) != 1:
+            raise Error("not-found", "No unique EC2 instance matched.")
+        return self._details(matches[0])
+
+    def server(self, id):
+        return self._details(self._instance(id))
+
+    def _details(self, item):
+        sid = instance_id(required(item, "instanceId"))
+        typ = required(item, "instanceType")
+        types = self._list("DescribeInstanceTypes", "instanceTypeSet", **{"InstanceType.1": typ})
+        if len(types) != 1 or types[0].findtext("instanceType") != typ:
+            raise Error("away", "EC2 did not identify this instance type.")
+        memory = int(required(types[0], "memoryInfo/sizeInMiB"))
+        mappings = [(required(d, "deviceName"), required(d, "ebs/volumeId"))
+                    for d in item.findall("blockDeviceMapping/item") if d.find("ebs") is not None]
+        disks = []
+        if mappings:
+            params = {"VolumeId.%d" % i: vol for i, (_, vol) in enumerate(mappings, 1)}
+            volumes = self._list("DescribeVolumes", "volumeSet", **params)
+            sizes = {required(v, "volumeId"): int(required(v, "size")) for v in volumes}
+            disks = [{"name": device, "key": vol, "size_gb": sizes[vol]} for device, vol in mappings]
+        return {"id": sid, "name": tag(item, "Name") or sid, "state": state_of(item), "addresses": addresses(item),
+                "memory_mb": memory, "arch": arch(item.findtext("architecture")), "disks": disks, "raw": record(item)}
+
+    def state(self, id):
+        return state_of(self._instance(id))
+
+    def _change_power(self, id, on, **options):
+        response = self._query("StartInstances" if on else "StopInstances", **{"InstanceId.1": id}, **options)
+        changes = items(response, "instancesSet")
+        if len(changes) != 1 or changes[0].findtext("instanceId") != id:
+            raise Error("away", "EC2 did not confirm the requested instance.")
+        expected = ("pending", "running") if on else ("stopping", "stopped")
+        if required(changes[0], "currentState/name") not in expected:
+            raise Error("refused", "EC2 did not accept the requested power change.")
+
+    def power(self, id, on):
+        if not isinstance(on, bool):
+            raise Error("refused", "Specify true or false for power.")
+        current = self.state(id)
+        wanted = "on" if on else "off"
+        if current == wanted:
+            return
+        if current not in ("on", "off"):
+            raise Error("busy", "The instance is between power states.")
+        self._change_power(id, on)
+        send(say="Waiting for EC2 to change power state.")
+        grace = time.monotonic() + GRACE
+        forced = False
+        while True:
+            state = self.state(id)
+            if state == wanted:
+                return
+            if state not in (current, "pending" if on else "stopping"):
+                raise Error("refused", "The EC2 power change failed.")
+            if not on and state == "stopping" and not forced and time.monotonic() >= grace:
+                send(say="EC2 is still stopping. Requesting a forced stop.")
+                self._change_power(id, False, Force="true")
+                forced = True
+            self._pause()
+
+    def boot_order(self, id, order):
+        # There is no EC2 boot-order setter. Only confirm an existing disk boot.
+        if order != ["HDD"] or not root_volume(self._instance(id)):
+            raise Error("refused", "EC2 only supports its existing root disk here.")
+
+    def offers(self):
+        rows = []
+        image_arch = size = None
+        if self.image:
+            images = self._list("DescribeImages", "imagesSet", **{"ImageId.1": self.image})
+            if len(images) != 1 or images[0].findtext("imageId") != self.image:
+                raise Error("not-found", "Check the AMI for this region.")
+            image = images[0]
+            image_arch = required(image, "architecture")
+            for mapping in image.findall("blockDeviceMapping/item"):
+                if mapping.findtext("deviceName") == image.findtext("rootDeviceName") and mapping.findtext("ebs/volumeSize"):
+                    size = int(mapping.findtext("ebs/volumeSize"))
+        for item in self._list("DescribeInstanceTypes", "instanceTypeSet"):
+            typ = required(item, "instanceType")
+            supported = [a.text for a in item.findall("processorInfo/supportedArchitectures/item")]
+            if image_arch and image_arch not in supported:
+                continue
+            cpu = image_arch or next((a for a in supported if arch(a)), None)
+            rows.append({"id": typ, "title": typ, "memory_mb": int(required(item, "memoryInfo/sizeInMiB")),
+                         "disk_gb": size, "price": None, "arch": arch(cpu), "places": [self.region]})
+        return rows
+
+    def create(self, name, offer, place, user_data="", ssh_key=""):
+        if (not isinstance(name, str) or not name.strip() or place != self.region
+                or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+", offer)):
+            raise Error("refused", "Supply a name, instance type and the signed-in region.")
+        matches = [i for i in self._live() if tag(i, "Name") == name]
+        if len(matches) > 1:
+            raise Error("refused", "Multiple EC2 instances have that name.")
+        if matches:
+            return {"id": instance_id(required(matches[0], "instanceId"))}
+        if not self.image:
+            raise Error("refused", "Select an AMI when signing in before creating an instance.")
+        # Regional idempotency even while the Name tag is not yet visible to DescribeInstances.
+        token = hashlib.sha256(("kiwi/" + self.region + "/" + name).encode()).hexdigest()
+        params = tags("instance", [("Name", name)])
+        if user_data:
+            params["UserData"] = base64.b64encode(user_data.encode()).decode()
+        if ssh_key:
+            params["KeyName"] = ssh_key
+        result = self._query("RunInstances", ClientToken=token, MinCount=1, MaxCount=1,
+                             ImageId=self.image, InstanceType=offer, **params)
+        return {"id": instance_id(required(result, "instancesSet/item/instanceId"))}
+
+    def delete(self, id):
+        result = self._query("TerminateInstances", **{"InstanceId.1": instance_id(id)})
+        if required(result, "instancesSet/item/instanceId") != id:
+            raise Error("away", "EC2 did not confirm termination for this instance.")
+
+    def snapshots(self, id):
+        params = {"Owner.1": "self", "Filter.1.Name": "tag:kiwi:instance", "Filter.1.Value.1": instance_id(id)}
+        rows = []
+        for snap in self._list("DescribeSnapshots", "snapshotSet", **params):
+            if tag(snap, "kiwi:instance") == id:
+                rows.append({"id": required(snap, "snapshotId"), "name": tag(snap, "Name"),
+                             "description": snap.findtext("description", ""), "creationTime": snap.findtext("startTime", ""),
+                             "state": required(snap, "status")})
+        return sorted(rows, key=lambda row: row["creationTime"])
+
+    def _problems(self, item, online):
+        if not isinstance(online, bool):
+            raise Error("refused", "Specify true or false for online.")
+        problems = []
+        if not root_volume(item):
+            problems.append("An EBS root volume is required.")
+        state = state_of(item)
+        if state not in ("on", "off"):
+            problems.append("Wait for the instance to finish changing state.")
+        elif not online and state != "off":
+            problems.append("Stop the instance before taking an offline snapshot.")
+        return problems
+
+    def snapshot_problems(self, id, online):
+        return self._problems(self._instance(id), online)
+
+    def snapshot(self, id, name, description="", online=True):
+        item = self._instance(id)
+        problems = self._problems(item, online)
+        if problems:
+            raise Error("refused", problems[0])
+        if not name.strip() or any(row["name"] == name for row in self.snapshots(id)):
+            raise Error("refused", "Choose a new snapshot name.")
+        params = tags("snapshot", [("Name", name), ("kiwi:instance", id)])
+        if description:
+            params["Description"] = description
+        created = self._query("CreateSnapshot", VolumeId=root_volume(item), **params)
+        sid = required(created, "snapshotId")
+        send(say="Waiting for the EBS snapshot.")
+        while True:
+            rows = self._list("DescribeSnapshots", "snapshotSet", **{"SnapshotId.1": sid, "Owner.1": "self"})
+            if len(rows) != 1 or rows[0].findtext("snapshotId") != sid:
+                raise Error("away", "EC2 did not confirm the new snapshot.")
+            status = required(rows[0], "status")
+            if status == "completed":
+                return
+            if status != "pending":
+                raise Error("refused", "The EBS snapshot failed.")
+            self._pause()
+
+    def _named(self, id, name):
+        matches = [row for row in self.snapshots(id) if name and row["name"] == name]
+        if len(matches) != 1:
+            raise Error("not-found", "No unique snapshot matched this instance.")
+        return matches[0]
+
+    def revert(self, id, name):
+        item = self._instance(id)
+        if state_of(item) != "on" or not root_volume(item):
+            raise Error("refused", "Root replacement requires a running EBS-backed instance.")
+        snap = self._named(id, name)
+        if snap["state"] != "completed":
+            raise Error("busy", "The snapshot is not ready.")
+        response = self._query("CreateReplaceRootVolumeTask", InstanceId=id, SnapshotId=snap["id"],
+                               DeleteReplacedRootVolume="false")
+        task = required(response, "replaceRootVolumeTask/replaceRootVolumeTaskId")
+        send(say="Waiting for the EC2 root volume replacement.")
+        while True:
+            rows = self._list("DescribeReplaceRootVolumeTasks", "replaceRootVolumeTaskSet",
+                              **{"ReplaceRootVolumeTaskId.1": task})
+            if len(rows) != 1 or rows[0].findtext("replaceRootVolumeTaskId") != task:
+                raise Error("away", "EC2 did not return the root volume task.")
+            state = required(rows[0], "taskState")
+            if state == "succeeded":
+                return
+            if state not in ("pending", "in-progress"):
+                raise Error("refused", "EC2 failed to replace the root volume.")
+            self._pause()
+
+    def delete_snapshot(self, id, name):
+        result = self._query("DeleteSnapshot", SnapshotId=self._named(id, name)["id"])
+        if result.findtext("return") != "true":
+            raise Error("refused", "EC2 did not remove the snapshot.")
+
+
+def main():
+    try:
+        q = json.loads(sys.stdin.readline())
+        method, args = q["do"], q.get("args", {})
+        if method.startswith("_") or method not in vars(EC2):
+            raise Error("not-able", "This EC2 operation is unavailable.")
+        login = method == "sign_in"
+        client = EC2(args if login else q.get("token", {}), q.get("api"))
+        send(ok=getattr(client, method)(**({} if login else args)))
+    except Error as e:
+        send(error={"kind": e.kind, "text": str(e)})
+    except (OSError, http.client.HTTPException):
+        send(error={"kind": "away", "text": "No complete answer from AWS."})
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        send(error={"kind": "refused", "text": "Check the question and the AWS response."})
+
+
+if __name__ == "__main__":
+    if hasattr(signal, "alarm"):
+        signal.signal(signal.SIGALRM, expired)
+        signal.alarm(TIMEOUT)
+    main()

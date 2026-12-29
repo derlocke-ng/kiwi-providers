@@ -21,7 +21,7 @@ class TestCheck(unittest.TestCase):
         self.program.write_text(self.source)
 
     def test_manifests(self):
-        for folder in ("netcup", "_template", "aws", "hetzner"):
+        for folder in ("netcup", "_template", "aws", "contabo", "digitalocean", "hetzner", "ionos"):
             with self.subTest(folder=folder):
                 check.manifest(check.ROOT / folder)
 
