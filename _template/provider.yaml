@@ -1,0 +1,9 @@
+name: _template
+title: Local example
+version: 1.0.0
+kind: machines
+status: ready
+sign_in: keys
+fields: [{"key": "name", "title": "Name", "secret": false, "help": "Give this local account a name."}]
+can: []
+api: []

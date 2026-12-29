@@ -1,0 +1,9 @@
+name: hetzner
+title: Hetzner Cloud
+version: 0.1.0
+kind: hosting
+status: planned
+sign_in: keys
+fields: [{"key": "token", "title": "Project token", "secret": true, "help": "Use a token for the project that owns the servers."}]
+can: []
+api: https://api.hetzner.cloud

@@ -1,0 +1,72 @@
+# kiwi-providers
+
+These are plug-ins for kiwi-server. Each folder is one place outside your network that Kiwi can work with: rented servers (`hosting`), storage for backups (`storage`), or virtual and real machines of your own (`machines`).
+
+kiwi-server ships with the plug-ins that were reviewed for its release. It never loads one from elsewhere.
+
+| Provider | State | What you can do |
+|---|---|---|
+| [netcup](netcup/) | Ready | Find a rented server. Inspect or format a disk. Change power and boot order. Upload and attach install media. Use snapshots and rescue. |
+| [Hetzner Cloud](hetzner/) | Planned | No program yet. |
+| [Amazon EC2](aws/) | Planned | No program yet. |
+
+Rent the server at netcup first. The plug-in cannot create it. It uses the [Server Control Panel API](https://www.servercontrolpanel.de/scp-core/api/v1/openapi). For an upload, SCP gives it a signed address for one PUT. Only the image goes there.
+
+## Write a provider
+
+1. Copy [`_template/`](_template/) to a new folder. Use the folder name as `name` in `provider.yaml`. Set the title, version and kind. Choose `hosting`, `storage` or `machines`.
+2. List the API addresses under `api`. Use `[]` for a local provider. Keep one field per line. Write lists on one line. Use JSON for field records and lists of URLs.
+3. Start with `sign_in` and `account`. For `keys`, declare each field's `key`, `title`, `secret` and `help`. Read the values from `args`. For `code`, leave `fields` empty.
+4. Pick one group below. Write each method and test it against a local stand-in. Add the group to `can` when it works. Mark a program `status: untested` until it ran against the real service. Keep a proposal at `status: planned` with `can: []` and no program.
+5. Run the check and tests from this folder. They use Python 3.11 to 3.14 and the standard library.
+
+```sh
+python3 tests/check.py
+python3 -m unittest tests/test_check.py tests/test_netcup.py
+```
+
+The check asks every method, including the ones left out of `can`. It looks for environment reads. It checks where the program writes during each call. Review new code before running it. The check cannot isolate an untrusted program.
+
+## One question per process
+
+Try the local example.
+
+```sh
+echo '{"do":"sign_in","args":{"name":"pear"},"token":{}}' | python3 _template/provider.py
+echo '{"do":"account","args":{},"token":{"name":"pear"}}' | python3 _template/provider.py
+```
+
+Read one JSON object from standard input. Each output line is a JSON object. Flush each line. A test can set `api` in the question to point to a local server.
+
+- Send progress as `{"say":"powering off"}`.
+- On renewal, send the new token on its own line immediately. For example, `{"token":{"name":"pear"}}`. kiwi-server saves it even if the call later fails.
+- End with the result in `ok` or an error such as `{"error":{"kind":"busy","text":"The server is busy."}}`. Use `{"ok":null}` for a successful action with no result.
+- Error kinds are `sign-in`, `not-found`, `busy`, `refused`, `away` and `not-able`. Use `not-able` for a method the provider does not have.
+
+For netcup, call `sign_in` with empty arguments. Open `ok.show` and show the person `ok.code.user_code`. Pass the whole `ok.code` object back as `args.code` to `sign_in`. It contains a private device code for polling. Store the resulting `ok.token` in the fleet's secrets. Send it as `token` on later calls. The access token stays in the process.
+
+Keep passwords, tokens, signed URLs, headers and API replies out of progress and errors. Use standard input for credentials. Never read the environment. Only write in the working folder. kiwi-server owns the fleet, asks before erasing anything and protects servers that must stay untouched. Do only what it asks.
+
+## Methods
+
+Use named arguments. A server ID is text. For example, `{"do":"state","args":{"id":"7"},"token":{}}` needs a login. With a valid token it can return `{"ok":"on"}`.
+
+- `servers` returns rows with `id`, `name`, `address` and `label`.
+- `find` and `server` return `id`, `name`, `addresses`, `state`, `arch`, `memory_mb`, `disks` and the original record in `raw`. Each disk has a `name`, a `size_gb` and a `key` that kiwi-server can compare before erasing it.
+- `power` waits for the requested state. `upload` reads the file in pieces and checks the SHA-256 of the bytes sent.
+- `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`.
+
+| Group | Calls |
+|---|---|
+| Always | `sign_in(code?)`, `account()` |
+| servers | `servers()`, `server(id)`, `find(word)` |
+| disks | `disks(id)`, `format_disk(id, name)` |
+| power | `state(id)`, `power(id, on)`, `boot_order(id, order)` |
+| media | `upload(key, file, sha256)`, `stored()`, `attach(id, key)`, `attached(id)`, `detach(id)`, `delete_media(key)` |
+| snapshots | `snapshots(id)`, `snapshot(id, name, description, online)`, `snapshot_problems(id, online)`, `revert(id, name)`, `delete_snapshot(id, name)` |
+| rescue | `rescue(id)`, `rescue_on(id)`, `rescue_off(id)` |
+| create | `offers()`, `create(name, offer, place, user_data, ssh_key)`, `delete(id)` |
+
+## Licence
+
+[GPL-3.0-or-later](LICENSE), as in kiwi-server.

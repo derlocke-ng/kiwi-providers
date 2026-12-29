@@ -1,0 +1,9 @@
+name: aws
+title: Amazon EC2
+version: 0.1.0
+kind: hosting
+status: planned
+sign_in: keys
+fields: [{"key": "access_key_id", "title": "Access key ID", "secret": false, "help": "Identify the key."}, {"key": "secret_access_key", "title": "Secret access key", "secret": true, "help": "Use the secret for that key."}, {"key": "session_token", "title": "Session token", "secret": true, "help": "For temporary credentials."}]
+can: []
+api: https://ec2.eu-central-1.amazonaws.com

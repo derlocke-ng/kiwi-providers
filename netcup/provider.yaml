@@ -1,0 +1,10 @@
+name: netcup
+title: netcup
+version: 1.0.0
+kind: hosting
+status: ready
+sign_in: code
+fields: []
+can: [servers, disks, power, media, snapshots, rescue]
+# SCP gives us the signed address for a single PUT when we ask to upload an ISO.
+api: https://www.servercontrolpanel.de
