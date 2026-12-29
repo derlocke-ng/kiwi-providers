@@ -7,7 +7,9 @@ kiwi-server ships with the plug-ins that were reviewed for its release. It never
 | Provider | State | What you can do |
 |---|---|---|
 | [netcup](netcup/) | Ready | Find a rented server. Inspect or format a disk. Change power and boot order. Upload and attach install media. Use snapshots and rescue. |
-| [Hetzner Cloud](hetzner/) | Planned | No program yet. |
+| [Hetzner Cloud](hetzner/) | Untested | Find, rent or delete a server. Change power. Attach public ISOs. Use snapshots and rescue. |
+| [DigitalOcean](digitalocean/) | Untested | Find, rent or delete a Droplet. Change power. Use snapshots. |
+| [Contabo](contabo/) | Untested | Find, rent or cancel an instance. Change power. Use snapshots and rescue. |
 | [Amazon EC2](aws/) | Planned | No program yet. |
 
 Rent the server at netcup first. The plug-in cannot create it. It uses the [Server Control Panel API](https://www.servercontrolpanel.de/scp-core/api/v1/openapi). For an upload, SCP gives it a signed address for one PUT. Only the image goes there.
@@ -22,7 +24,7 @@ Rent the server at netcup first. The plug-in cannot create it. It uses the [Serv
 
 ```sh
 python3 tests/check.py
-python3 -m unittest tests/test_check.py tests/test_netcup.py
+python3 -m unittest discover -s tests
 ```
 
 The check asks every method, including the ones left out of `can`. It looks for environment reads. It checks where the program writes during each call. Review new code before running it. The check cannot isolate an untrusted program.

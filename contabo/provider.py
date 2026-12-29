@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Contabo hosting provider. One question per process."""
+import contextlib
+import email.utils
+import http.client
+import json
+import re
+import signal
+import ssl
+import sys
+import time
+import urllib.parse
+import uuid
+
+BASE = "https://api.contabo.com"
+PREFIX = "/v1"
+COLLECTION = "/compute/instances"
+AUTH = "https://auth.contabo.com"
+TOKEN_PATH = "/auth/realms/contabo/protocol/openid-connect/token"
+FIELDS = ("client_id", "client_secret", "username", "password")
+TASK_TIMEOUT = 900
+GRACE_SECONDS = 60
+POLL_SECONDS = 2
+
+
+class Error(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def send(**line):
+    print(json.dumps(line, allow_nan=False), flush=True)
+
+
+def number(value):
+    if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        raise Error("refused", "Expected a positive numeric ID.")
+    return str(value)
+
+
+def unique(rows):
+    if len(rows) != 1:
+        raise Error("not-found", "No unique match. Check the name or address.")
+    return rows[0]
+
+
+def timeout(*_):
+    raise TimeoutError()
+
+
+def retry_delay(headers, attempt):
+    value = headers.get("Retry-After")
+    if value is not None:
+        if value.isascii() and value.isdigit():
+            return int(value)
+        try:
+            return max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    reset = headers.get("RateLimit-Reset", "")
+    if reset.isascii() and reset.isdigit():
+        return max(0, int(reset) - time.time())
+    return 2 ** attempt
+
+
+class Contabo:
+    def __init__(self, token, api=None):
+        self.base = (api or BASE).rstrip("/")
+        self.deadline = time.monotonic() + TASK_TIMEOUT
+        self.auth = self.base if api else AUTH
+        self.credentials = token
+        self.access = None
+
+    def _remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise Error("away", "The operation did not finish in time.")
+        return left
+
+    def _pause(self, seconds):
+        if seconds >= self._remaining():
+            raise Error("away", "The next check would exceed the time limit.")
+        time.sleep(seconds)
+
+    def _request(self, method, base, path, headers, data):
+        # Direct connections only. Never follow a redirect, proxy or API-supplied URL.
+        u = urllib.parse.urlsplit(base)
+        if not u.hostname or u.username is not None or u.query or u.fragment:
+            raise Error("refused", "Check the API address.")
+        local = u.hostname in ("localhost", "127.0.0.1", "::1")
+        seconds = min(2 if local else 60, self._remaining())
+        if u.scheme == "https":
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs()
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=seconds, context=context)
+        elif local and u.scheme == "http":
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=seconds)
+        else:
+            raise Error("refused", "Use HTTPS for the API.")
+        headers["x-request-id"] = str(uuid.uuid4())
+        # A socket timeout alone does not bound a slow stream of bytes.
+        if hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            with contextlib.closing(conn):
+                conn.request(method, u.path + path, data, headers)
+                with conn.getresponse() as r:
+                    return r.status, r.headers, r.read() if r.status < 300 else b""
+        finally:
+            if hasattr(signal, "setitimer"):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+
+    def _api(self, method, path, body=None, **query):
+        headers = {"Accept": "application/json", "Authorization": "Bearer " + self._token()}
+        data = None
+        if body is not None:
+            data = json.dumps(body, allow_nan=False).encode()
+            headers["Content-Type"] = "application/json"
+        path = PREFIX + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        # Three attempts in all for reads. Never replay a write after an uncertain result.
+        for attempt in range(3):
+            status, response, raw = self._request(method, self.base, path, headers, data)
+            if status < 300:
+                try:
+                    return json.loads(raw) if raw else None
+                except ValueError:
+                    raise Error("away", "The API returned invalid JSON.")
+            if method == "GET" and attempt < 2 and (status == 429 or status >= 500):
+                self._pause(retry_delay(response, attempt))
+                continue
+            kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
+            if status >= 500 or status == 408:
+                kind = "away"
+            raise Error(kind, "The API returned HTTP %d." % status)
+
+    def _check_login(self):
+        for key in FIELDS:
+            value = self.credentials.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise Error("sign-in", "Provide all four Contabo API credentials.")
+
+    def _token(self):
+        if self.access is None:
+            self._check_login()
+            fields = {k: self.credentials[k] for k in FIELDS}
+            data = urllib.parse.urlencode(dict(fields, grant_type="password")).encode()
+            headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+            status, _, raw = self._request("POST", self.auth, TOKEN_PATH, headers, data)
+            if status != 200:
+                kind = "away" if status >= 500 else "busy" if status == 429 else "sign-in"
+                raise Error(kind, "Contabo could not issue an access token.")
+            value = json.loads(raw).get("access_token")
+            if not isinstance(value, str) or not re.fullmatch(r"[!-~]+", value):
+                raise Error("sign-in", "No usable access token from Contabo.")
+            self.access = value
+        return self.access
+
+    def sign_in(self, client_id=None, client_secret=None, username=None, password=None):
+        self.credentials = {"client_id": client_id, "client_secret": client_secret, "username": username, "password": password}
+        self.account()
+        return {"token": self.credentials}
+
+    def account(self):
+        records = self._api("GET", COLLECTION, size=1)["data"]
+        if not isinstance(records, list):
+            raise Error("away", "The API did not confirm read access.")
+        result = {"name": self.credentials["username"]}
+        if records:
+            result.update(id=str(records[0]["customerId"]), tenant=records[0]["tenantId"])
+        return result
+
+    def _list(self, path):
+        page, count = 1, 0
+        while True:
+            result = self._api("GET", path, page=page)
+            rows, info = result["data"], result["_pagination"]
+            if not isinstance(rows, list) or info["page"] != page:
+                raise Error("away", "Invalid page in the API response.")
+            yield from rows
+            count += len(rows)
+            if page >= info["totalPages"]:
+                if count != info["totalElements"]:
+                    raise Error("away", "The list changed or is incomplete. Try again.")
+                break
+            page += 1
+
+    def _get(self, id):
+        row = unique(self._api("GET", COLLECTION + "/" + id)["data"])
+        if number(row["instanceId"]) != id:
+            raise Error("away", "The API returned a different instance.")
+        return row
+
+    def _state(self, record):
+        status = record["status"]
+        return {"running": "on", "stopped": "off"}.get(status, status)
+
+    def _describe(self, record):
+        sid = number(record["instanceId"])
+        ips = [(record["ipConfig"].get(family) or {}).get("ip") for family in ("v4", "v6")]
+        ips.extend(item["v4"]["ip"] for item in record.get("additionalIps", []))
+        size = record["diskMb"] / 1024
+        return {"id": sid, "name": record.get("displayName") or record["name"], "addresses": [ip for ip in ips if ip],
+                "state": self._state(record), "arch": None, "memory_mb": record["ramMb"],
+                "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("createdDate"), size]}],
+                "raw": record}
+
+    def servers(self):
+        rows = []
+        for record in self._list(COLLECTION):
+            server = self._describe(record)
+            address = next(iter(server["addresses"]), "")
+            rows.append({"id": server["id"], "name": server["name"], "address": address,
+                         "label": " · ".join(filter(None, (server["name"], address)))})
+        return rows
+
+    def server(self, id):
+        return self._describe(self._get(id))
+
+    def find(self, word):
+        if re.fullmatch(r"[0-9]+", str(word)):
+            return self.server(number(word))
+        matches = []
+        for record in self._list(COLLECTION):
+            row = self._describe(record)
+            if word and (word in row["addresses"] or word in (record["name"], record.get("displayName"))):
+                matches.append(row["id"])
+        return self.server(unique(matches))
+
+    def _existing(self, name):
+        if not isinstance(name, str) or not name.strip() or name.strip() != name:
+            raise Error("refused", "Give a server name without surrounding spaces.")
+        # Finish the entire lookup before sending a single billable request.
+        matches = [number(record["instanceId"]) for record in self._list(COLLECTION)
+                   if name in (record["name"], record["displayName"])]
+        if matches:
+            return {"id": unique(matches), "name": name}
+
+    def state(self, id):
+        return self._state(self._get(id))
+
+    def _action(self, id, action, body=None):
+        path = COLLECTION + "/" + id + "/actions/" + action
+        receipt = unique(self._api("POST", path, body)["data"])
+        # The receipt identifies the accepted command. Only the instance reports its state.
+        if number(receipt["instanceId"]) != id or receipt["action"].lower() != action:
+            raise Error("refused", "Contabo did not confirm the requested action.")
+
+    def _await_state(self, id, wanted, grace=False):
+        until = time.monotonic() + GRACE_SECONDS
+        while True:
+            state = self.state(id)
+            if state == wanted:
+                return True
+            if state == "error":
+                raise Error("refused", "The server entered an error state.")
+            if grace and time.monotonic() >= until:
+                if state not in ("on", "rescue"):
+                    raise Error("busy", "The server is still changing state.")
+                return False
+            self._pause(POLL_SECONDS)
+
+    def power(self, id, on):
+        if not isinstance(on, bool):
+            raise Error("refused", "Say whether to power the server on or off.")
+        wanted = "on" if on else "off"
+        state = self.state(id)
+        if state == wanted:
+            return
+        if state not in ("on", "off") and not (state == "rescue" and not on):
+            raise Error("busy", "The server is not ready to change power.")
+        send(say="powering " + wanted)
+        if on:
+            self._action(id, "start")
+        else:
+            self._action(id, "shutdown")
+            if self._await_state(id, "off", grace=True):
+                return
+            send(say="forcing power off")
+            self._action(id, "stop")
+        self._await_state(id, wanted)
+
+    def boot_order(self, id, order):
+        raise Error("not-able", "The API has no boot order operation.")
+
+    def rescue(self, id):
+        return {"active": self.state(id) == "rescue"}
+
+    def rescue_on(self, id):
+        server = self._get(id)
+        if server["status"] == "rescue":
+            return
+        if self._state(server) not in ("on", "off"):
+            raise Error("busy", "The instance is busy.")
+        keys = server.get("sshKeys")
+        self._action(id, "rescue", {"sshKeys": keys} if keys else {})
+        self._await_state(id, "rescue")
+
+    def rescue_off(self, id):
+        if self.state(id) == "rescue":
+            self._action(id, "restart")
+            self._await_state(id, "on")
+
+    def snapshots(self, id):
+        rows = [dict(s, creationTime=s["createdDate"]) for s in self._list(COLLECTION + "/" + id + "/snapshots")
+                if str(s["instanceId"]) == id]
+        return sorted(rows, key=lambda row: row["creationTime"])
+
+    def snapshot_problems(self, id, online=True):
+        if not isinstance(online, bool):
+            raise Error("refused", "Specify whether the snapshot is online.")
+        state = self.state(id)
+        if state not in ("on", "off"):
+            return ["The server is busy."]
+        if not online and state != "off":
+            return ["Power off the server before an offline snapshot."]
+        return []
+
+    def _snapshot(self, id, name):
+        return unique([s for s in self.snapshots(id) if s["name"] == name])
+
+    def snapshot(self, id, name, description="", online=True):
+        if not name.strip() or len(name.splitlines()) != 1 or name != name.strip():
+            raise Error("refused", "Give the snapshot a single-line name.")
+        problems = self.snapshot_problems(id, online)
+        if problems:
+            raise Error("busy", problems[0])
+        body = {"name": name, "description": description}
+        self._api("POST", COLLECTION + "/" + id + "/snapshots", body)
+
+    def _snapshot_path(self, id, name):
+        key = self._snapshot(id, name)["snapshotId"]
+        if key in (self.access, self.credentials["client_secret"], self.credentials["password"]):
+            raise Error("refused", "Invalid snapshot identifier.")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+            raise Error("refused", "Invalid snapshot identifier.")
+        return COLLECTION + "/" + id + "/snapshots/" + key
+
+    def revert(self, id, name):
+        self._api("POST", self._snapshot_path(id, name) + "/rollback", {})
+
+    def delete_snapshot(self, id, name):
+        self._api("DELETE", self._snapshot_path(id, name))
+
+    def offers(self):
+        # This catalogue is relative to an existing instance. Do not infer new regions.
+        result = {}
+        for record in self._list(COLLECTION):
+            path = COLLECTION + "/" + number(record["instanceId"]) + "/products/available"
+            for product in self._api("GET", path)["data"]:
+                if product.get("locationChangeRequired"):
+                    continue
+                pid = product["productId"]
+                row = result.setdefault(pid, {
+                    "id": pid, "title": product.get("frontendName") or product["name"], "price": product["vsPrice"],
+                    "memory_mb": int(product["ramSizeGb"] * 1024), "disk_gb": product["diskSizeGb"],
+                    "arch": None, "places": [],
+                })
+                if record["region"] not in row["places"]:
+                    row["places"].append(record["region"])
+        return list(result.values())
+
+    def create(self, name, offer, place, user_data="", ssh_key="", image=None):
+        found = self._existing(name)
+        if found:
+            return found
+        if not all(isinstance(value, str) and value.strip() for value in (offer, place)):
+            raise Error("refused", "Choose an offer and a place.")
+        body = {"displayName": name, "productId": offer, "region": place, "period": 1}
+        if image:
+            body["imageId"] = image
+        if user_data:
+            body["userData"] = user_data
+        if ssh_key:
+            body["sshKeys"] = [int(number(ssh_key))]
+        server = unique(self._api("POST", COLLECTION, body)["data"])
+        return {"id": number(server["instanceId"]), "name": name}
+
+    def delete(self, id):
+        reply = self._api("POST", COLLECTION + "/" + id + "/cancel", {})
+        result = unique(reply["data"])
+        if number(result["instanceId"]) != id:
+            raise Error("away", "Contabo returned a different instance.")
+        return {"cancelDate": result["cancelDate"]}
+
+
+def main():
+    try:
+        q = json.loads(sys.stdin.readline())
+        method, args = q["do"], q.get("args", {})
+        if method.startswith("_") or method not in vars(Contabo):
+            raise Error("not-able", "This provider does not have that method.")
+        if "id" in args:
+            args["id"] = number(args["id"])
+        client = Contabo(q.get("token", {}), q.get("api"))
+        if method != "sign_in":
+            client._check_login()
+        send(ok=getattr(client, method)(**args))
+    except Error as e:
+        send(error={"kind": e.kind, "text": str(e)})
+    except (OSError, http.client.HTTPException):
+        send(error={"kind": "away", "text": "No complete reply from the API. Check the server before retrying."})
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
+        send(error={"kind": "refused", "text": "Check the question and the API response."})
+
+
+if __name__ == "__main__":
+    if hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGALRM, timeout)
+    main()
