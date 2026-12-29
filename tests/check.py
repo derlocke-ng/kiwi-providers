@@ -140,6 +140,31 @@ def ask(program, question):
     return answer
 
 
+def calls(function):
+    """The methods of its own object that a function calls."""
+    return {c.func.attr for c in ast.walk(function) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+            and isinstance(c.func.value, ast.Name) and c.func.value.id == "self"}
+
+
+def habits(tree):
+    """What every cloud has in common. A program without methods of these names answers for itself."""
+    methods = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    if "create" in methods:
+        # An order is accepted long before there is a server. The wait can be in a method that create calls.
+        seen, todo = set(), ["create"]
+        while todo:
+            name = todo.pop()
+            if name in methods and name not in seen:
+                seen.add(name)
+                todo.extend(calls(methods[name]))
+        need(any(name.startswith(("_wait", "_await")) for name in seen), "create returns before the server is there: call a _wait or _await method")
+    if "find" in methods:
+        # A fleet records the ID. A name can change or be given twice.
+        first = min((node for node in ast.walk(methods["find"]) if isinstance(node, ast.If)), key=lambda node: node.lineno, default=None)
+        found = first and any(isinstance(node, ast.Return) and node.value and "server" in calls(node.value) for node in first.body)
+        need(found, "find looks for a server's ID first: return self.server(...) for it")
+
+
 def folder(path):
     d = manifest(path)
     program = path / "provider.py"
@@ -151,11 +176,13 @@ def folder(path):
     need(program.is_file(), "missing provider.py")
     # A branch that runs only after a real login may never be reached below.
     environment = {"environ", "environb", "getenv", "getenvb"}
-    for node in ast.walk(ast.parse(program.read_bytes(), str(program))):
+    tree = ast.parse(program.read_bytes(), str(program))
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             need(node.attr not in environment, "provider reads the environment")
         if isinstance(node, ast.ImportFrom) and node.module == "os":
             need(not any(a.name in environment for a in node.names), "provider imports the environment")
+    habits(tree)
     # Ask about omitted groups too. Missing credentials still distinguish a method from an unknown one.
     always = {"sign_in": {f["key"]: "example" for f in d["fields"]}, "account": {}}
     for group, methods in {"always": always, **GROUPS, "unknown": {"unknown_method": {}}}.items():
