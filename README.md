@@ -62,7 +62,9 @@ Use named arguments. A server ID is text. For example, `{"do":"state","args":{"i
 - `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`. A value that the provider's API does not name is `null`. Never order something without a price before the person has seen it at the provider.
 - `create` names the ID of the new server in its first progress line where the provider gives it before the server runs. Treat the order as billable even if a later check fails. Success requires a running server with an IP address. A private IP counts. This check does not test reachability.
 
-The five rental plug-ins remember names in the private token. They send a token update before placing an order or accepting an existing match. Save it immediately, even on failure, and serialize calls using the latest token. Keep the token out of logs. If a remembered name disappears, `create` stops. Check the provider console for the original order. Use a fresh name only for a separate, confirmed rental. A fresh login, an older token or simultaneous calls can lose this history. A plug-in cannot detect a past order that is absent from both its token and the provider's inventory.
+The five rental plug-ins remember names in the private token. They send a token update before placing an order or accepting an existing match. Save it immediately, even on failure, and serialize calls using the latest token. Keep the token out of logs. A definite refusal of the order itself or a successful `delete` releases the name. A complete HTTP 4xx response to the order counts as a refusal except for 408, 409, 425 and 429. EC2 also requires a readable error code and treats throttling and idempotency errors as uncertain. A failure during a later check keeps the name reserved.
+
+If a remembered name disappears, `create` stops. Check the provider console for the original order. If there is none, sign in again and order anew. A fresh login, an older token or simultaneous calls can lose this history. A plug-in cannot detect a past order that is absent from both its token and the provider's inventory.
 
 | Group | Calls |
 |---|---|

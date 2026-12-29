@@ -13,6 +13,7 @@ import time
 from unittest import mock
 
 from tests import check
+from tests.hosting import Orders
 
 SECRET = "very-private-value"
 SESSION = "temporary-session-value"
@@ -28,8 +29,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = data.encode()
         elif not isinstance(data, bytes):
             data = json.dumps(data).encode()
-        self.send_response(status)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_response(400 if status == "short" else status)
+        self.send_header("Content-Length", str(len(data) + (status == "short")))
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
@@ -53,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = do_PATCH = serve
 
 
-class Cloud:
+class Cloud(Orders):
     before_delete = 0  # the questions a deletion asks first
 
     def setUp(self):
@@ -67,6 +68,27 @@ class Cloud:
         self.token = dict(self.login)
         self.program = Path(self.provider.__file__).resolve()
 
+    unreadable = 202
+
+    def fail_order(self, status):
+        self.api.fail, self.api.failures = self.rent, [status]
+
+    def order_count(self):
+        return sum((c[:2] if isinstance(self.rent, tuple) else c[0]) == self.rent for c in self.api.calls)
+
+    def test_only_successful_delete_releases_the_name(self):
+        args = dict(self.create, name="fruit")
+        self.ok("create", **args)
+        saved = self.token
+        self.api.fail, self.api.failures = self.write, [403]
+        self.error("refused", "delete", id=self.sid)
+        self.assertEqual(self.token, saved)
+        self.ok("delete", id=self.sid)
+        self.assertEqual(len(self.renewals), 1)
+        self.after_delete()
+        self.assertNotEqual(self.ok("create", **args)["id"], self.sid)
+        self.assertEqual(self.order_count(), 1)
+
     def ask(self, method, **args):
         q = {"do": method, "args": args, "token": self.token, "api": self.url}
         result = subprocess.run([sys.executable, "-I", "-B", "-S", str(self.program)], input=json.dumps(q) + "\n",
@@ -75,6 +97,7 @@ class Cloud:
         self.assertEqual(list(self.tmp.iterdir()), [])
         lines = [json.loads(line) for line in result.stdout.splitlines()]
         # Kiwi saves renewals on receipt, even when the final answer is an error.
+        self.renewals = [line["token"] for line in lines[:-1] if "token" in line]
         for line in lines[:-1]:
             if "token" in line:
                 self.assertEqual(list(line), ["token"])
@@ -188,6 +211,6 @@ class Cloud:
         self.assertRegex(self.answer["error"]["text"], r"^Check the [^.]+(console|Console|Panel)[^.]+\.$")
         for args in (self.create, dict(self.create, offer=self.other_offer)):
             answer = self.ask("create", **args)
-            orders = [c for c in s.calls if (c[:2] if isinstance(self.rent, tuple) else c[0]) == self.rent]
-            self.assertEqual(len(orders), 1)
+            self.assertEqual(self.order_count(), 1)
             self.assertRegex(answer["error"]["text"], "EC2|IONOS")
+            self.assertIn("If there is none, sign in again and order anew.", answer["error"]["text"])

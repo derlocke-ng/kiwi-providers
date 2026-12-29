@@ -8,7 +8,11 @@ Sign in with the project's `token`. Kiwi checks it by asking for one server. Thi
 
 `offers` lists server types by name, with the available locations in `places`. A location stays listed until its deprecation deadline, if any. Each entry in `price` is the gross monthly price for one location, with the IPv4 address that a new server gets. Hetzner bills that address separately. Choose a type and location with `offer` and `place`. The default `image` is `ubuntu-24.04`. You can supply a different image name or ID as a string. `ssh_key` is the name or ID of a key already in the project. Kiwi passes `user_data` as text.
 
-**Creating a server costs money.** Kiwi checks every page for the exact name before placing one order. It announces the ID before waiting for any creation and follow-up actions. Both new and uniquely matched servers must be running, unlocked and have an IP address. Without an SSH key Hetzner sets a root password, which Kiwi does not pass on: give an SSH key. A unique match returns its ID and name even if the requested settings differ. Keep the [latest private token](../README.md#methods) across retries. Check the Hetzner Cloud Console if the order is missing. `delete` removes only the given server ID. Look at the project's Primary IPs afterwards: the API description does not say whether the address that came with the server goes with it, and an address that stays costs money.
+**Creating a server costs money.** Kiwi checks every page for the exact name before placing one order. It announces the ID before waiting for any creation and follow-up actions. Both new and uniquely matched servers must be running, unlocked and have an IP address. Without an SSH key Hetzner sets a root password, which Kiwi does not pass on: give an SSH key. A unique match returns its ID and name even if the requested settings differ.
+
+Keep the [latest private token](../README.md#methods) across retries. A definite refusal of the order or a successful `delete` frees the name. If the answer is uncertain, Kiwi remembers the name and will not order again. Check the Hetzner Cloud Console for an existing order. If there is none, sign in again and order anew. Signing in clears the order history for all names.
+
+`delete` removes only the given server ID. Look at the project's Primary IPs afterwards: the API description does not say whether the address that came with the server goes with it, and an address that stays costs money.
 
 ## Power, snapshots and recovery
 

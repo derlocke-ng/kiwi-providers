@@ -26,6 +26,7 @@ BUSY = THROTTLED + ("IncorrectInstanceState", "IncorrectState", "VolumeInUse", "
 ENDED = ("shutting-down", "terminated")
 INSTANCE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 AMI = re.compile(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+VOLUME = re.compile(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 # The intersection of the regional EC2 and STS endpoint lists in provider.yaml.
 REGIONS = """
 af-south-1 ap-east-1 ap-east-2 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-south-1 ap-south-2
@@ -190,6 +191,11 @@ def root_volume(item):
 class EC2:
     def __init__(self, credentials, api=None):
         self.login = credentials
+        orders = credentials.get("orders", {})
+        if isinstance(orders, list):  # Earlier tokens only recorded names.
+            orders = {"pending": orders}
+        self.pending = orders.get("pending", [])
+        self.numbers = orders.get("numbers", {})
         keys = ("region", "access_key_id", "secret_access_key", "session_token", "image_id")
         self.credentials = {k: credentials[k] for k in keys if credentials.get(k)}
         self.region = credentials.get("region")
@@ -233,9 +239,11 @@ class EC2:
         with contextlib.closing(conn):
             conn.request("POST", "/", body, headers)
             with conn.getresponse() as r:
-                return r.status, r.getheader("Retry-After"), r.read() if r.status == 200 else r.read(65536)
+                data = r.read() if r.status == 200 else r.read(65536)
+                # A bounded read can return short without raising IncompleteRead.
+                return r.status, r.getheader("Retry-After"), b"" if r.length else data
 
-    def _query(self, action, **params):
+    def _query(self, action, *, order=None, **params):
         identity = action == "GetCallerIdentity"
         version = "2011-06-15" if identity else "2016-11-15"
         body = urllib.parse.urlencode(dict(Action=action, Version=version, **params)).encode()
@@ -253,6 +261,10 @@ class EC2:
                 kind = error_kind(status, code)
                 if identity and status == 403:
                     kind = "sign-in"
+                reason = code.strip().removeprefix("Client.")
+                if (order and 400 <= status < 500 and status not in (408, 409, 425, 429)
+                        and reason and reason not in THROTTLED and not reason.startswith(("Idempotent", "Idempotency"))):
+                    self._forget(order)
                 raise Error(kind, "AWS declined the request (HTTP %d)." % status, code)
             root = parse(data)
             if root.tag != action + "Response":
@@ -435,26 +447,45 @@ class EC2:
                          "disk_gb": size, "price": None, "arch": arch(cpu), "places": [self.region]})
         return rows
 
+    def _save_orders(self):
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        self.login = dict(self.login, orders={"pending": self.pending, "numbers": self.numbers})
+        send(token=self.login)
+
+    def _forget(self, name):
+        self.order_error = None
+        self.pending = [n for n in self.pending if n != name]
+        self._save_orders()
+
     def _remember(self, name, found):
         self.order_error = CHECK_ORDER
-        # Kiwi saves token updates even if this process loses the reply to the order.
-        orders = self.login.get("orders", [])
-        if name not in orders:
-            self.login = dict(self.login, orders=orders + [name])
-            send(token=self.login)
+        if name not in self.pending:
+            self.pending = self.pending + [name]
+            self._save_orders()
         elif not found:
-            raise Error("refused", CHECK_ORDER)
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
+
+    def _client_token(self, name):
+        number = self.numbers.get(name, 0)
+        prefix = "kiwi/" if not number else "kiwi/%d/" % number
+        return hashlib.sha256((prefix + self.region + "/" + name).encode()).hexdigest()
+
+    def _matches(self, item, name, token):
+        # An earlier termination can remain visible even after ordering a replacement.
+        return (item.findtext("clientToken") == token or
+                (tag(item, "Name") == name and (not self.numbers.get(name) or state_of(item) not in ENDED)))
 
     def create(self, name, offer, place, user_data="", ssh_key=""):
         if (not isinstance(name, str) or not name.strip() or place != self.region
                 or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+", offer)):
             raise Error("refused", "Supply a name, instance type and the signed-in region.")
-        token = hashlib.sha256(("kiwi/" + self.region + "/" + name).encode()).hexdigest()
+        token = self._client_token(name)
         self.order_error = CHECK_ORDER
         known = self._instances()
         if len({instance_id(required(i, "instanceId")) for i in known}) != len(known):
             raise Error("away", CHECK_ORDER)
-        matches = [i for i in known if tag(i, "Name") == name or i.findtext("clientToken") == token]
+        matches = [i for i in known if self._matches(i, name, token)]
         if matches:
             self._remember(name, True)
             if len(matches) != 1 or tag(matches[0], "Name") != name:
@@ -470,8 +501,7 @@ class EC2:
             if ssh_key:
                 params["KeyName"] = ssh_key
             self._remember(name, False)
-            # Never advance to another token, even if EC2 says this one is spent.
-            result = self._query("RunInstances", ClientToken=token, MinCount=1, MaxCount=1,
+            result = self._query("RunInstances", order=name, ClientToken=token, MinCount=1, MaxCount=1,
                                  ImageId=self.image, InstanceType=offer, **params)
             item, = items(result, "instancesSet")
         sid = instance_id(required(item, "instanceId"))
@@ -484,12 +514,22 @@ class EC2:
 
     def delete(self, id):
         item = self._instance(id)
-        for disk in item.findall("blockDeviceMapping/item"):
-            if disk.find("ebs") is not None and disk.findtext("ebs/deleteOnTermination") != "false":
-                raise Error("refused", "Check DeleteOnTermination for all attached volumes in the EC2 console before terminating.")
+        name = tag(item, "Name")
+        root = root_volume(item)
+        for disk in item.findall("blockDeviceMapping/item/ebs"):
+            if disk.findtext("status") == "detached" or disk.findtext("deleteOnTermination") == "false":
+                continue
+            volume = required(disk, "volumeId")
+            if volume != root:
+                if not VOLUME.fullmatch(volume):
+                    raise Error("refused", "EC2 did not identify the attached volume.")
+                raise Error("refused", "Check DeleteOnTermination for volume %s in the EC2 console before terminating." % volume)
         result = self._query("TerminateInstances", **{"InstanceId.1": id})
         if required(result, "instancesSet/item/instanceId") != id:
             raise Error("away", "EC2 did not confirm termination for this instance.")
+        if name and self._matches(item, name, self._client_token(name)):
+            self.numbers = {**self.numbers, name: self.numbers.get(name, 0) + 1}
+            self._forget(name)
 
     def snapshots(self, id):
         params = {"Owner.1": "self", "Filter.1.Name": "tag:kiwi:instance", "Filter.1.Value.1": instance_id(id)}
@@ -551,7 +591,7 @@ class EC2:
         item = self._instance(id)
         if state_of(item) != "on" or not root_volume(item):
             raise Error("refused", "Root replacement requires a running EBS-backed instance.")
-        if not re.fullmatch(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})", root_volume(item)):
+        if not VOLUME.fullmatch(root_volume(item)):
             raise Error("refused", "EC2 did not identify the root volume.")
         snap = self._named(id, name)
         if snap["state"] != "completed":

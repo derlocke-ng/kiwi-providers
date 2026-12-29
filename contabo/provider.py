@@ -129,12 +129,13 @@ class Contabo:
             with contextlib.closing(conn):
                 conn.request(method, u.path + path, data, headers)
                 with conn.getresponse() as r:
-                    return r.status, r.headers, r.read() if r.status < 300 else b""
+                    # A truncated POST reply cannot confirm a refusal.
+                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
         finally:
             if hasattr(signal, "setitimer"):
                 signal.setitimer(signal.ITIMER_REAL, 0)
 
-    def _api(self, method, path, body=None, **query):
+    def _api(self, method, path, body=None, *, order=None, **query):
         headers = {"Accept": "application/json"}
         data = None
         if body is not None:
@@ -156,6 +157,8 @@ class Contabo:
             kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
             if status >= 500 or status == 408:
                 kind = "away"
+            if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
+                self._forget(order)
             raise Error(kind, "The API returned HTTP %d." % status)
 
     def _check_login(self):
@@ -267,12 +270,10 @@ class Contabo:
         records = list(self._list(COLLECTION))
         if len({number(r["instanceId"]) for r in records}) != len(records):
             raise Error("away", CHECK_ORDER)
-        matches = [record for record in records if name in (record["name"], record.get("displayName"))]
+        matches = [r for r in records if not r.get("cancelDate") and name in (r["name"], r.get("displayName"))]
         if matches:
             self._remember(name, True)
             record = unique(matches)
-            if record.get("cancelDate"):
-                raise Error("refused", CHECK_ORDER)
             return {"id": number(record["instanceId"]), "name": name}
 
     def state(self, id):
@@ -434,6 +435,14 @@ class Contabo:
             row["places"] = [place for place in row["places"] if place != region]
         return [row for row in result.values() if row["places"]]
 
+    def _forget(self, *names):
+        self.order_error = None
+        orders = self.credentials.get("orders", [])
+        remaining = [name for name in orders if name not in names]
+        if remaining != orders:
+            self.credentials = dict(self.credentials, orders=remaining)
+            send(token=self.credentials)
+
     def _remember(self, name, found):
         self.order_error = CHECK_ORDER
         # Kiwi saves token updates even if this process loses the reply to the order.
@@ -442,7 +451,8 @@ class Contabo:
             self.credentials = dict(self.credentials, orders=orders + [name])
             send(token=self.credentials)
         elif not found:
-            raise Error("refused", CHECK_ORDER)
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
 
     def create(self, name, offer, place, user_data="", ssh_key="", image=None):
         found = self._existing(name)
@@ -461,17 +471,21 @@ class Contabo:
         if ssh_key:
             body["sshKeys"] = [int(number(ssh_key))]
         self._remember(name, False)
-        server = unique(self._api("POST", COLLECTION, body)["data"])
+        server = unique(self._api("POST", COLLECTION, body, order=name)["data"])
         sid = number(server["instanceId"])
         send(say="Instance %s is ordered. Waiting until it runs." % sid)
         self._await_ready(sid)
         return {"id": sid, "name": name}
 
     def delete(self, id):
+        record = self._get(id)
+        if record.get("cancelDate"):
+            return {"cancelDate": record["cancelDate"]}
         reply = self._api("POST", COLLECTION + "/" + id + "/cancel", {})
         result = unique(reply["data"])
-        if number(result["instanceId"]) != id:
-            raise Error("away", "Contabo returned a different instance.")
+        if number(result["instanceId"]) != id or not result.get("cancelDate"):
+            raise Error("away", "Contabo did not confirm cancellation of this instance.")
+        self._forget(record["name"], record.get("displayName"))
         return {"cancelDate": result["cancelDate"]}
 
 

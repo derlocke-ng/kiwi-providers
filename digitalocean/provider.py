@@ -123,12 +123,13 @@ class DigitalOcean:
             with contextlib.closing(conn):
                 conn.request(method, u.path + path, data, headers)
                 with conn.getresponse() as r:
-                    return r.status, r.headers, r.read() if r.status < 300 else b""
+                    # A truncated POST reply cannot confirm a refusal.
+                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
         finally:
             if hasattr(signal, "setitimer"):
                 signal.setitimer(signal.ITIMER_REAL, 0)
 
-    def _api(self, method, path, body=None, **query):
+    def _api(self, method, path, body=None, *, order=None, **query):
         headers = {"Accept": "application/json", "Authorization": "Bearer " + self._token()}
         data = None
         if body is not None:
@@ -151,6 +152,8 @@ class DigitalOcean:
                 kind = "busy"
             if status >= 500 or status == 408:
                 kind = "away"
+            if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
+                self._forget(order)
             raise Error(kind, "The API returned HTTP %d." % status)
 
     def _token(self):
@@ -366,6 +369,14 @@ class DigitalOcean:
                  "memory_mb": size["memory"], "disk_gb": size["disk"], "arch": None, "places": size["regions"]}
                 for size in self._list("/sizes") if size["available"] and size["regions"]]
 
+    def _forget(self, *names):
+        self.order_error = None
+        orders = self.login.get("orders", [])
+        remaining = [name for name in orders if name not in names]
+        if remaining != orders:
+            self.login = dict(self.login, orders=remaining)
+            send(token=self.login)
+
     def _remember(self, name, found):
         self.order_error = CHECK_ORDER
         # Kiwi saves token updates even if this process loses the reply to the order.
@@ -374,7 +385,8 @@ class DigitalOcean:
             self.login = dict(self.login, orders=orders + [name])
             send(token=self.login)
         elif not found:
-            raise Error("refused", CHECK_ORDER)
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
 
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24-04-x64"):
         found = self._existing(name)
@@ -393,7 +405,7 @@ class DigitalOcean:
         if ssh_key:
             body["ssh_keys"] = [int(ssh_key) if str(ssh_key).isascii() and str(ssh_key).isdigit() else ssh_key]
         self._remember(name, False)
-        reply = self._api("POST", COLLECTION, body)
+        reply = self._api("POST", COLLECTION, body, order=name)
         sid = number(reply["droplet"]["id"])
         send(say="Droplet %s is ordered. Waiting until it runs." % sid)
         # 202 only says that the order was accepted. The linked action says how it ended.
@@ -403,7 +415,9 @@ class DigitalOcean:
         return {"id": sid, "name": reply["droplet"]["name"]}
 
     def delete(self, id):
+        name = self._get(id)["name"]
         self._api("DELETE", "/droplets/" + id)
+        self._forget(name)
 
 
 def main():

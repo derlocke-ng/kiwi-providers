@@ -14,7 +14,9 @@ Power uses `suspend` and `resume` for a Cube and `stop` and `start` for every ot
 
 **Creation incurs charges.** Pick a template UUID from `offers` and an existing datacenter UUID as `place`. Check availability and price with IONOS first. Give a unique name. This requests a Cube together with its own disk, as IONOS demands. The optional `image` argument is the ID of the image for that disk. Without it the disk is empty. `ssh_key` (the public key itself) and `user_data` need the ID of a public Linux image. The new server has no network card, so it has no address until you add one at IONOS.
 
-Kiwi announces the composite `DATACENTER/SERVER` ID before polling the queued request. For both a new order and a unique exact name match in that datacenter it checks for `AVAILABLE`, a `RUNNING` VM and an IP on a network card. A running Cube without an address gives an error. Add a network card with an IP in IONOS, then retry with the same name and the [latest private token](../README.md#methods) to recover the existing `id`. Duplicate names and missing previous orders stop creation.
+Kiwi announces the composite `DATACENTER/SERVER` ID before polling the queued request. For both a new order and a unique exact name match in that datacenter it checks for `AVAILABLE`, a `RUNNING` VM and an IP on a network card. A running Cube without an address gives an error. Add a network card with an IP in IONOS, then retry with the same name to recover the existing `id`. Duplicate names stop creation.
+
+Keep the [latest private token](../README.md#methods) across retries. A definite refusal of the order or a successful `delete` frees the name. If the answer is uncertain, Kiwi remembers the name and will not order again. Check the IONOS Cloud Console for an existing order. If there is none, sign in again and order anew. Signing in clears the order history for all names.
 
 Delete targets only the specified server with `deleteVolumes=false`. Kiwi names the volumes that stay. They cost money until you delete them. What happens to a Cube's own disk is not described.
 

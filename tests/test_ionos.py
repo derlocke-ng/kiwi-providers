@@ -97,7 +97,7 @@ class TestIonos(Cloud, unittest.TestCase):
     other_offer = OTHER
     sid, bad_ids = SID, (SERVER, "dc/" + SERVER, DC + "/id", SID.replace("a", "g"))
     groups = {"servers", "power", "create"}
-    before_delete = 2
+    before_delete = 3
 
     def setUp(self):
         super().setUp()
@@ -113,6 +113,10 @@ class TestIonos(Cloud, unittest.TestCase):
                                     {"id": OTHER, "properties": {"ips": ["10.160.12.12", "2001:db8::7"]}}]}
         s.tasks, s.states, s.lost = [], [], False
         s.location = self.url + BASE + STATUS
+
+    def after_delete(self):
+        self.api.pages[SERVERS].remove(self.api.record)
+        self.api.pages[SERVERS + "/" + NEW + "/nics"] = self.api.pages[PATH + "/nics"]
 
     def test_login(self):
         self.token = {}
@@ -269,6 +273,13 @@ class TestIonos(Cloud, unittest.TestCase):
         with mock.patch.object(time, "sleep", side_effect=lambda _: s.record["metadata"].update(state="FAILED")), \
                 mock.patch.object(provider, "send"), self.assertRaises(provider.Error):
             self.client(self.login, self.url).create(**dict(CREATE, name="fruit"))
+
+    def test_refused_read_after_acceptance_keeps_order(self):
+        self.api.fail, self.api.failures = ("GET", STATUS), [403]
+        self.error("refused", "create", **CREATE)
+        self.api.pages[SERVERS].pop()
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.order_count(), 1)
 
     def test_id_before_failed_status(self):
         self.api.tasks = ["FAILED"]

@@ -34,10 +34,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if code == "cut":
             return
         data = b"" if payload is None else json.dumps(payload).encode()
-        self.send_response(code)
+        self.send_response(400 if code == "short" else code)
         for key, value in headers.items():
             self.send_header(key, value)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(data) + (code == "short")))
         self.end_headers()
         self.wfile.write(data)
 
@@ -129,7 +129,46 @@ class API:
         return [(m, p, b) for m, p, b, _ in self.calls if m != "GET"]
 
 
-class Hosting:
+class Orders:
+    """The same saved-token contract for all five rental programs."""
+
+    def test_definite_refusal_releases_the_name(self):
+        for status in (403, 422):
+            self.fail_order(status)
+            answer = self.ask("create", **self.create)
+            self.assertEqual(answer["error"]["kind"], "refused")
+            self.assertIn("HTTP %d" % status, answer["error"]["text"])
+            self.assertEqual(len(self.renewals), 2)
+            self.assertNotEqual(self.renewals[0], self.token)
+        self.assertEqual(self.order_count(), 2)
+
+    def test_uncertain_order_is_not_repeated(self):
+        for status in (408, 409, 425, 429, 503, self.unreadable, "short"):
+            with self.subTest(status=status):
+                args = dict(self.create, name="order-%s" % status)
+                self.fail_order(status)
+                count = self.order_count()
+                self.assertIn("error", self.ask("create", **args))
+                self.assertEqual(len(self.renewals), 1)
+                saved = self.token
+                answer = self.ask("create", **args)
+                self.assertEqual(self.order_count(), count + 1)
+                self.assertEqual(self.token, saved)
+                self.assertRegex(answer["error"]["text"], r"^Check the .+(console|Console|Panel).+\. "
+                                 r"If there is none, sign in again and order anew\.$")
+
+    def test_sign_in_clears_an_invisible_order(self):
+        self.fail_order("cut")
+        self.error("away", "create", **self.create)
+        self.assertTrue(self.token["orders"])
+        self.token = self.ok("sign_in", **self.login)["token"]
+        self.assertNotIn("orders", self.token)
+        self.fail_order("cut")
+        self.error("away", "create", **self.create)
+        self.assertEqual(self.order_count(), 2)
+
+
+class Hosting(Orders):
     """A mixin. Each TestCase supplies an API, a module and its client class."""
 
     def setUp(self):
@@ -143,7 +182,16 @@ class Hosting:
         threading.Thread(target=self.http.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
-        self.token = self.api.login
+        self.token = self.login = self.api.login
+
+    create = CREATE
+    unreadable = 201  # The failure fixture returns a message without a server.
+
+    def fail_order(self, status):
+        self.api.fail("POST", self.api.collection, status)
+
+    def order_count(self):
+        return self.api.paths().count(("POST", self.api.collection))
 
     def ask(self, method, **args):
         q = {"do": method, "args": args, "token": self.token, "api": self.url}
@@ -153,6 +201,7 @@ class Hosting:
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.lines = [json.loads(line) for line in result.stdout.splitlines()]
         # Kiwi saves renewals on receipt, even when the final answer is an error.
+        self.renewals = [line["token"] for line in self.lines[:-1] if "token" in line]
         for line in self.lines[:-1]:
             if "token" in line:
                 self.assertEqual(list(line), ["token"])
@@ -382,6 +431,30 @@ class Hosting:
         self.error("not-found", "create", **CREATE)
         self.assertEqual(len(api.changes()), 1)
 
+    def test_only_successful_delete_releases_the_name(self):
+        api = self.api
+        args = dict(CREATE, name="pear")
+        self.ok("create", **args)
+        saved = self.token
+        api.fail(*api.deletion[:2], 403)
+        self.error("refused", "delete", id="7")
+        self.assertEqual(self.token, saved)
+        api.calls.clear()
+        self.assertEqual(self.ok("delete", id="7"), api.delete_answer)
+        self.assertEqual(api.paths()[:2], [("GET", api.single), api.deletion[:2]])
+        self.assertNotIn("pear", self.token["orders"])
+        api.records.pop()
+        self.assertEqual(self.ok("create", **args)["id"], "9")
+        self.assertEqual(self.order_count(), 1)
+
+    def test_refused_read_after_acceptance_keeps_order(self):
+        api = self.api
+        api.fail("GET", api.collection + "/9", 403)
+        self.error("refused", "create", **CREATE)
+        api.records.pop()
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.order_count(), 1)
+
     def test_create_and_delete_only_one_id(self):
         api = self.api
         self.assertEqual(self.ok("create", **CREATE), {"id": "9", "name": CREATE["name"]})
@@ -458,6 +531,7 @@ class Hosting:
             answer = self.ask("create", **args)
             self.assertEqual(len(api.changes()), 1)
             self.assertRegex(answer["error"]["text"], "Contabo|DigitalOcean|Hetzner")
+            self.assertIn("If there is none, sign in again and order anew.", answer["error"]["text"])
 
     def test_repeated_inventory_cannot_rent(self):
         self.api.records.append(self.api.records[0])

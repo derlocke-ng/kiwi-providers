@@ -22,9 +22,11 @@ Creation sets the tags `Name` and `kiwi:instance`. Listing, reverting and deleti
 
 **Creation incurs charges.** Select an AMI in the login, an instance type as `offer` and the same region as `place`. Check the AMI, networking, costs and compatibility before launching. The program uses EC2 networking defaults. `ssh_key` is the name of an existing regional EC2 key pair. Give plain text as `user_data` for base64 encoding. Either may be empty.
 
-Kiwi checks all pages for the exact Name tag and the regional [ClientToken](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Run_Instance_Idempotency.html) derived from the region and name. It uses one token per name. An ended instance, conflicting matches or a spent token stop the order. Kiwi never advances to another token. It announces the ID and checks that EC2 shows that exact instance running with an IP address before returning `id`. A single live match gets the same checks. Keep the [latest private token](../README.md#methods) across retries.
+Kiwi checks all pages for the exact Name tag and the regional [ClientToken](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Run_Instance_Idempotency.html) derived from the region, name and a counter for that name. The counter starts at zero and advances only after EC2 confirms termination through Kiwi. Retries keep the same ClientToken. Ended instances from earlier orders no longer match. Conflicting matches or a spent current token stop the order. Kiwi announces the ID and checks that EC2 shows that exact instance running with an IP address before returning `id`. A single live match gets the same checks.
 
-Termination targets one instance. Kiwi refuses if any attached EBS volume could be deleted or EC2 omits its deletion flag. Review `DeleteOnTermination` in the EC2 console. Retained volumes can still incur charges.
+Keep the [latest private token](../README.md#methods) across retries. A definite refusal of the order or a successful `delete` frees the name. If the answer is uncertain, Kiwi remembers the name and will not order again. Check the EC2 console for an existing order. If there is none, sign in again and order anew. Signing in clears the order history for all names. This also resets the counters, so EC2 may still recognize an earlier ClientToken.
+
+Termination targets one instance. The root volume may be deleted with it. For each other attached EBS volume, Kiwi requires `DeleteOnTermination=false`. If the flag is true or missing, Kiwi stops and names the volume to check in the EC2 console. Retained volumes can still incur charges.
 
 ## Not there yet
 

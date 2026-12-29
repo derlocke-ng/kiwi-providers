@@ -71,6 +71,8 @@ class AwsHandler(Handler):
         signature = provider.sign(LOGIN["access_key_id"], SECRET, REGION, "sts" if identity else "ec2", headers, raw)
         if self.headers.get("Authorization") != signature or headers.get("X-Amz-Security-Token") != s.session:
             return self.reply(403, xml("ErrorResponse", {"Error": {"Code": "InvalidClientTokenId", "Message": ECHO}}))
+        if action == "DescribeInstances" and "InstanceId.1" in params and self.failure("DescribeOne"):
+            return
         if self.failure(action):
             return
         if s.bad is not None:
@@ -183,6 +185,17 @@ class TestAWS(Cloud, unittest.TestCase):
         s.snaps = [snapshot(OTHER, "before", "snap-ffffaaaa")]
         s.rented, s.lost, s.hidden, s.refused = set(), False, False, {}
 
+    unreadable = 200
+
+    def fail_order(self, status):
+        if status == "cut" or status == 200:
+            return super().fail_order(status)
+        self.api.error, self.api.status, self.api.code = self.rent, status, "UnauthorizedOperation"
+
+    def after_delete(self):
+        # Terminated instances can remain in DescribeInstances.
+        self.assertEqual(self.api.record["instanceState"]["name"], "shutting-down")
+
     def test_login_temporary_and_long_lived(self):
         self.token = {}
         self.token = self.ok("sign_in", **LOGIN)["token"]
@@ -194,6 +207,56 @@ class TestAWS(Cloud, unittest.TestCase):
         self.token = self.ok("sign_in", **dict(LOGIN, session_token="", image_id=""))["token"]
         self.assertNotIn("session_token", self.token)
         self.assertEqual(self.ok("account")["id"], IDENTITY["Account"])
+
+    def test_delete_rotates_only_this_names_token_and_lost_answer_does_not(self):
+        s = self.api
+        first = hashlib.sha256(("kiwi/" + REGION + "/new").encode()).hexdigest()
+        self.ok("create", **CREATE)
+        self.assertEqual(s.rented, {first})
+        s.record = s.instances[-1]
+        self.ok("delete", id=NEW)
+        s.record["instanceState"]["name"] = "terminated"
+        s.error, s.code = self.rent, "InvalidAMIID.NotFound"
+        self.error("not-found", "create", **CREATE)
+        refused = s.calls[-1][1]["ClientToken"]
+        s.error = None
+        before_order = self.token
+        s.lost = s.hidden = True
+        self.error("away", "create", **CREATE)
+        second = s.calls[-1][1]["ClientToken"]
+        self.assertNotEqual(second, first)
+        self.assertEqual(second, refused)
+        self.ok("delete", id=NEW)  # Repeating the old termination cannot release the hidden replacement.
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.order_count(), 3)
+        # Even if the caller lost the renewal too, the request has the very same ClientToken.
+        self.token = before_order
+        self.error("away", "create", **CREATE)
+        self.assertEqual(s.calls[-1][1]["ClientToken"], second)
+        self.assertEqual(s.rented, {first, second})
+        self.error("away", "create", **dict(CREATE, name="another"))
+        self.assertEqual(s.calls[-1][1]["ClientToken"], hashlib.sha256(("kiwi/" + REGION + "/another").encode()).hexdigest())
+
+    def test_legacy_order_and_uncertain_error_codes_stay_remembered(self):
+        s = self.api
+        self.token["orders"] = ["legacy"]
+        s.error = self.rent
+        for s.code in ("Client.IdempotentParameterMismatch", "Client.RequestLimitExceeded", "Throttling", "ThrottlingException", ""):
+            args = dict(CREATE, name="name-" + s.code)
+            count = self.order_count()
+            self.assertIn("error", self.ask("create", **args))
+            self.error("refused", "create", **args)
+            self.assertEqual(self.order_count(), count + 1)
+        self.error("refused", "create", **dict(CREATE, name="legacy"))
+        self.assertEqual(self.order_count(), 5)
+
+    def test_refused_read_after_acceptance_keeps_order(self):
+        s = self.api
+        s.fail, s.failures = "DescribeOne", [403]
+        self.error("refused", "create", **CREATE)
+        s.instances.pop()
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.order_count(), 1)
 
     def test_ended_name_never_rotates_token(self):
         s = self.api
@@ -524,6 +587,16 @@ class TestAWS(Cloud, unittest.TestCase):
         self.error("refused", "revert", id=SID, name="before")
         self.assertNotIn("CreateReplaceRootVolumeTask", [a for a, _ in s.calls])
 
+    def test_termination_allows_the_root_and_retained_data(self):
+        disks = self.api.record["blockDeviceMapping"]
+        disks[0]["ebs"]["deleteOnTermination"] = "true"
+        disks.append(dict(deviceName="/dev/sdb", ebs=dict(volumeId="vol-aaaaaaaa", deleteOnTermination="false")))
+        disks.append(dict(deviceName="/dev/sdc", ebs=dict(volumeId="vol-bbbbbbbb", status="detached")))
+        self.ok("delete", id=SID)
+        del disks[0]["ebs"]["deleteOnTermination"]
+        self.ok("delete", id=SID)
+        self.assertEqual([a for a, _ in self.api.calls].count("TerminateInstances"), 2)
+
     def test_termination_must_not_erase_a_volume(self):
         for flag in ("true", None):
             disk = {"volumeId": "vol-aaaaaaaa"}
@@ -531,4 +604,5 @@ class TestAWS(Cloud, unittest.TestCase):
                 disk["deleteOnTermination"] = flag
             self.api.record["blockDeviceMapping"] = [{"deviceName": "/dev/sdb", "ebs": disk}]
             self.error("refused", "delete", id=SID)
+            self.assertIn(disk["volumeId"], self.answer["error"]["text"])
         self.assertNotIn("TerminateInstances", [a for a, _ in self.api.calls])

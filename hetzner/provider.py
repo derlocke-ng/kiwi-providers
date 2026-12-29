@@ -122,12 +122,13 @@ class Hetzner:
             with contextlib.closing(conn):
                 conn.request(method, u.path + path, data, headers)
                 with conn.getresponse() as r:
-                    return r.status, r.headers, r.read() if r.status < 300 else b""
+                    # A truncated POST reply cannot confirm a refusal.
+                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
         finally:
             if hasattr(signal, "setitimer"):
                 signal.setitimer(signal.ITIMER_REAL, 0)
 
-    def _api(self, method, path, body=None, **query):
+    def _api(self, method, path, body=None, *, order=None, **query):
         headers = {"Accept": "application/json", "Authorization": "Bearer " + self._token()}
         data = None
         if body is not None:
@@ -148,6 +149,8 @@ class Hetzner:
             kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
             if status >= 500 or status == 408:
                 kind = "away"
+            if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
+                self._forget(order)
             raise Error(kind, "The API returned HTTP %d." % status)
 
     def _token(self):
@@ -436,6 +439,14 @@ class Hetzner:
                                "arch": self._arch(plan), "places": places})
         return result
 
+    def _forget(self, *names):
+        self.order_error = None
+        orders = self.login.get("orders", [])
+        remaining = [name for name in orders if name not in names]
+        if remaining != orders:
+            self.login = dict(self.login, orders=remaining)
+            send(token=self.login)
+
     def _remember(self, name, found):
         self.order_error = CHECK_ORDER
         # Kiwi saves token updates even if this process loses the reply to the order.
@@ -444,7 +455,8 @@ class Hetzner:
             self.login = dict(self.login, orders=orders + [name])
             send(token=self.login)
         elif not found:
-            raise Error("refused", CHECK_ORDER)
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
 
     def create(self, name, offer, place, user_data="", ssh_key="", image="ubuntu-24.04"):
         found = self._existing(name)
@@ -461,7 +473,7 @@ class Hetzner:
         if ssh_key:
             body["ssh_keys"] = [str(ssh_key)]
         self._remember(name, False)
-        reply = self._api("POST", COLLECTION, body)
+        reply = self._api("POST", COLLECTION, body, order=name)
         sid = number(reply["server"]["id"])
         send(say="Server %s is ordered. Waiting until it runs." % sid)
         # The power-on that follows the creation is an action of its own.
@@ -472,9 +484,11 @@ class Hetzner:
         return {"id": sid, "name": reply["server"]["name"]}
 
     def delete(self, id):
+        name = self._get(id)["name"]
         reply = self._api("DELETE", "/servers/" + id)
         if reply and reply.get("action"):
             self._wait(reply["action"])
+        self._forget(name)
 
 
 def main():

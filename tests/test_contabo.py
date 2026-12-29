@@ -118,10 +118,19 @@ class TestContabo(Hosting, unittest.TestCase):
     def test_cancelled_instance_is_no_answer_to_an_order(self):
         # cancelDate as in the example of the instance record (api-v1.yaml).
         self.api.records.append(dict(self.api.record(8, CREATE["name"]), cancelDate="2021-06-03"))
-        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
+        self.assertEqual(self.ok("create", **CREATE)["id"], "9")
+        self.assertEqual(self.order_count(), 1)
+
+    def test_old_cancellation_cannot_release_an_invisible_replacement(self):
+        self.api.records[1].update(self.api.delete_answer)
+        args = dict(CREATE, name="pear")
+        self.api.lose = True
+        self.error("away", "create", **args)
         self.api.records.pop()
-        self.error("refused", "create", **CREATE)
-        self.assertFalse(self.api.changes())
+        self.ok("delete", id="7")
+        self.error("refused", "create", **args)
+        self.assertEqual(self.order_count(), 1)
 
     def test_order_that_needs_a_person(self):
         self.api.new_states = ["pending_payment"]

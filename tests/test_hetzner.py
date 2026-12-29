@@ -171,7 +171,7 @@ class TestHetzner(Hosting, Locking, unittest.TestCase):
             with self.assertRaises(provider.Error) as failure:
                 self.client(self.token, self.url).delete("7")
         self.assertEqual(failure.exception.kind, "away")
-        self.assertEqual(self.api.paths(), [("DELETE", SERVER), ("GET", self.api.tasks)])
+        self.assertEqual(self.api.paths(), [("GET", SERVER), ("DELETE", SERVER), ("GET", self.api.tasks)])
 
     def test_missing_create_action_still_checks_next_actions(self):
         for name, fields in (("absent", {}), ("null", {"action": None})):

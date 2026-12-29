@@ -141,9 +141,10 @@ class Ionos:
         with contextlib.closing(conn):
             conn.request(method, "/cloudapi/v6" + path, data, headers)
             with conn.getresponse() as r:
-                return r.status, r.headers, r.read() if r.status < 300 else b""
+                # A truncated POST reply cannot confirm a refusal.
+                return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
 
-    def _call(self, method, path, body=None, *, order=False):
+    def _call(self, method, path, body=None, *, order=None):
         for attempt in range(4):
             status, headers, raw = self._http(method, path, body)
             if method == "GET" and (status == 429 or 500 <= status < 600) and attempt < 3:
@@ -153,6 +154,8 @@ class Ionos:
                 kind = {401: "sign-in", 404: "not-found", 409: "busy", 423: "busy", 429: "busy"}.get(status, "refused")
                 if status >= 500 or status == 408:
                     kind = "away"
+                if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
+                    self._forget(order)
                 raise Error(kind, "IONOS declined the request (HTTP %d)." % status)
             if method != "GET":
                 if status != 202:
@@ -319,6 +322,14 @@ class Ionos:
                          "disk_gb": p["storageSize"], "price": None, "arch": None, "places": places})
         return rows
 
+    def _forget(self, *names):
+        self.order_error = None
+        orders = self.login.get("orders", [])
+        remaining = [name for name in orders if name not in names]
+        if remaining != orders:
+            self.login = dict(self.login, orders=remaining)
+            send(token=self.login)
+
     def _remember(self, name, found):
         self.order_error = CHECK_ORDER
         # Kiwi saves token updates even if this process loses the reply to the order.
@@ -327,7 +338,8 @@ class Ionos:
             self.login = dict(self.login, orders=orders + [name])
             send(token=self.login)
         elif not found:
-            raise Error("refused", CHECK_ORDER)
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
 
     def create(self, name, offer, place, user_data="", ssh_key="", image=""):
         dc, template = uuid(place), uuid(offer)
@@ -353,7 +365,7 @@ class Ionos:
         else:
             body = {"properties": {"name": name, "templateUuid": template, "type": "CUBE"},
                     "entities": {"volumes": {"items": [{"properties": volume}]}}}
-            record, location = self._call("POST", path, body, order=True)
+            record, location = self._call("POST", path, body, order=name)
         sid = dc + "/" + uuid(record["id"])
         send(say="Server %s is ordered. Checking whether it runs." % sid)
         if not matches:
@@ -376,8 +388,10 @@ class Ionos:
             raise Error("busy", "The server runs without an IP address, so check its network cards in the IONOS Cloud Console.")
 
     def delete(self, id):
+        name = self._record(id)["properties"].get("name")
         left = [uuid(v["id"]) for v in self._items(server_path(id) + "/volumes") if v["properties"].get("type") != "DAS"]
         self._call("DELETE", server_path(id) + "?deleteVolumes=false")
+        self._forget(name)
         if left:
             send(say="These volumes stay at IONOS and cost money until you delete them: %s." % ", ".join(left))
 

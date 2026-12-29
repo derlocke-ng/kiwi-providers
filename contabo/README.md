@@ -10,9 +10,11 @@ Pass `client_id`, `client_secret`, `username` and `password` from the Customer C
 
 `offers` lists the products and regions named in the API description. The description gives no price and no memory for them, so both are `null`. Contabo names them only for products that an existing instance could change to. Kiwi adds them where it finds them, as the full price without the discount for a change. A live product name and disk size replace the catalogue values. Kiwi omits a region if any instance there would have to move. Fees for a region or for the setup are not included. Check the price at Contabo before ordering.
 
-Kiwi checks all instance names and display names. A cancelled instance still reserves its name. A unique current match is checked without comparing settings. Kiwi names the ID at once and requires the instance to be running with an IP address before returning its ID and name. Payment, verification and stopped states produce an error. Keep the [latest private token](../README.md#methods) across retries. If the order is missing, check the Customer Control Panel.
+Kiwi checks instance names and display names, skipping instances with a `cancelDate` even if that date is still to come. A unique current match is checked without comparing settings. Kiwi names the ID at once and requires the instance to be running with an IP address before returning its ID and name. Payment, verification and stopped states produce an error.
 
-**`delete` requests cancellation.** It sends one cancellation for the supplied instance ID, leaving the date to Contabo. Cancellation takes effect on the `cancelDate` returned in the result. Do not assume service or billing stops when you submit the request.
+Keep the [latest private token](../README.md#methods) across retries. A definite refusal of the order or a successful `delete` frees the name. If the answer is uncertain, Kiwi remembers the name and will not order again. Check the Contabo Customer Control Panel for an existing order. If there is none, sign in again and order anew. Signing in clears the order history for all names.
+
+**`delete` requests cancellation.** It reads the instance first and returns any existing cancellation date. Otherwise it sends one cancellation for that ID, leaving the date to Contabo. Cancellation takes effect on the `cancelDate` returned in the result. Do not assume service or billing stops when you submit the request.
 
 ## Power and recovery
 
