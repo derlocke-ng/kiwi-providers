@@ -34,10 +34,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if code == "cut":
             return
         data = b"" if payload is None else json.dumps(payload).encode()
-        self.send_response(code)
+        self.send_response(400 if code == "short" else code)
         for key, value in headers.items():
             self.send_header(key, value)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(len(data) + (code == "short")))
         self.end_headers()
         self.wfile.write(data)
 
@@ -80,6 +80,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if api.states:
                 api.records[1]["status"] = api.states.pop(0)
             return self.send(200, api.detail(api.records[1]))
+        if method == "GET" and path.startswith(api.collection + "/"):
+            for record in api.records:
+                if path == "%s/%s" % (api.collection, record.get("id", record.get("instanceId"))):
+                    if api.new_states:
+                        record["status"] = api.new_states.pop(0)
+                    return self.send(200, api.detail(record))
         return self.send(*api.reply(method, path, body, params))
 
     do_GET = do_POST = do_DELETE = serve
@@ -93,8 +99,10 @@ class API:
     delete_answer = None
     lose = stuck = failed = redirect_login = False
     tasks = None
+    reset = 1  # the wait after a 429 whose RateLimit-Reset is nine seconds away
 
     def __init__(self):
+        self.new_states = []
         self.single = self.collection + "/7"
         self.calls, self.states, self.commands, self.failures = [], [], [], {}
         self.records = [self.record(6, "plum"), self.record(7, "pear")]
@@ -121,7 +129,46 @@ class API:
         return [(m, p, b) for m, p, b, _ in self.calls if m != "GET"]
 
 
-class Hosting:
+class Orders:
+    """The same saved-token contract for all five rental programs."""
+
+    def test_definite_refusal_releases_the_name(self):
+        for status in (403, 422):
+            self.fail_order(status)
+            answer = self.ask("create", **self.create)
+            self.assertEqual(answer["error"]["kind"], "refused")
+            self.assertIn("HTTP %d" % status, answer["error"]["text"])
+            self.assertEqual(len(self.renewals), 2)
+            self.assertNotEqual(self.renewals[0], self.token)
+        self.assertEqual(self.order_count(), 2)
+
+    def test_uncertain_order_is_not_repeated(self):
+        for status in (408, 409, 425, 429, 503, self.unreadable, "short"):
+            with self.subTest(status=status):
+                args = dict(self.create, name="order-%s" % status)
+                self.fail_order(status)
+                count = self.order_count()
+                self.assertIn("error", self.ask("create", **args))
+                self.assertEqual(len(self.renewals), 1)
+                saved = self.token
+                answer = self.ask("create", **args)
+                self.assertEqual(self.order_count(), count + 1)
+                self.assertEqual(self.token, saved)
+                self.assertRegex(answer["error"]["text"], r"^Check the .+(console|Console|Panel).+\. "
+                                 r"If there is none, sign in again and order anew\.$")
+
+    def test_sign_in_clears_an_invisible_order(self):
+        self.fail_order("cut")
+        self.error("away", "create", **self.create)
+        self.assertTrue(self.token["orders"])
+        self.token = self.ok("sign_in", **self.login)["token"]
+        self.assertNotIn("orders", self.token)
+        self.fail_order("cut")
+        self.error("away", "create", **self.create)
+        self.assertEqual(self.order_count(), 2)
+
+
+class Hosting(Orders):
     """A mixin. Each TestCase supplies an API, a module and its client class."""
 
     def setUp(self):
@@ -135,7 +182,16 @@ class Hosting:
         threading.Thread(target=self.http.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
-        self.token = self.api.login
+        self.token = self.login = self.api.login
+
+    create = CREATE
+    unreadable = 201  # The failure fixture returns a message without a server.
+
+    def fail_order(self, status):
+        self.api.fail("POST", self.api.collection, status)
+
+    def order_count(self):
+        return self.api.paths().count(("POST", self.api.collection))
 
     def ask(self, method, **args):
         q = {"do": method, "args": args, "token": self.token, "api": self.url}
@@ -144,6 +200,14 @@ class Hosting:
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.lines = [json.loads(line) for line in result.stdout.splitlines()]
+        # Kiwi saves renewals on receipt, even when the final answer is an error.
+        self.renewals = [line["token"] for line in self.lines[:-1] if "token" in line]
+        for line in self.lines[:-1]:
+            if "token" in line:
+                self.assertEqual(list(line), ["token"])
+                self.token = line["token"]
+                self.assertIsInstance(self.token, dict)
+        self.lines[:-1] = [line for line in self.lines[:-1] if "token" not in line]
         for line in self.lines[:-1]:
             self.assertEqual(list(line), ["say"])
         for secret in (ACCESS, PASSWORD, SECRET, "Authorization", "rescue-password", "wrong-token"):
@@ -264,9 +328,10 @@ class Hosting:
             self.error(kind, "account")
             self.assertEqual(len(api.calls), 3)
         with mock.patch.object(time, "sleep") as sleep, mock.patch.object(time, "time", return_value=100):
-            for headers, seconds in [({"Retry-After": "7"}, 7), ({"RateLimit-Reset": "109"}, 9),
-                                     ({"Retry-After": email.utils.formatdate(105, usegmt=True)}, 5)]:
-                api.fail("GET", api.collection, 429, **headers)
+            for code, headers, seconds in [(429, {"Retry-After": "7"}, 7), (429, {"RateLimit-Reset": "109"}, api.reset),
+                                           (503, {"RateLimit-Reset": "109"}, 1),
+                                           (429, {"Retry-After": email.utils.formatdate(105, usegmt=True)}, 5)]:
+                api.fail("GET", api.collection, code, **headers)
                 self.client(self.token, self.url).account()
                 sleep.assert_called_with(seconds)
         api.fail("GET", api.collection, 429, **{"Retry-After": "999999"})
@@ -366,11 +431,50 @@ class Hosting:
         self.error("not-found", "create", **CREATE)
         self.assertEqual(len(api.changes()), 1)
 
+    def test_only_successful_delete_releases_the_name(self):
+        api = self.api
+        args = dict(CREATE, name="pear")
+        self.ok("create", **args)
+        saved = self.token
+        api.fail(*api.deletion[:2], 403)
+        self.error("refused", "delete", id="7")
+        self.assertEqual(self.token, saved)
+        api.calls.clear()
+        self.assertEqual(self.ok("delete", id="7"), api.delete_answer)
+        self.assertEqual(api.paths()[:2], [("GET", api.single), api.deletion[:2]])
+        self.assertNotIn("pear", self.token["orders"])
+        api.records.pop()
+        self.assertEqual(self.ok("create", **args)["id"], "9")
+        self.assertEqual(self.order_count(), 1)
+
+    def test_refused_read_after_acceptance_keeps_order(self):
+        api = self.api
+        api.fail("GET", api.collection + "/9", 403)
+        self.error("refused", "create", **CREATE)
+        api.records.pop()
+        self.error("refused", "create", **CREATE)
+        self.assertEqual(self.order_count(), 1)
+
     def test_create_and_delete_only_one_id(self):
         api = self.api
         self.assertEqual(self.ok("create", **CREATE), {"id": "9", "name": CREATE["name"]})
         self.assertEqual(self.ok("delete", id="7"), api.delete_answer)
         self.assertEqual(api.changes(), [("POST", api.collection, api.create_body), api.deletion])
+
+    def test_create_names_the_id_and_waits_until_the_server_runs(self):
+        api, p = self.api, self.provider
+        api.new_states = [api.intermediate if api.intermediate != "migrating" else "initializing", api.running]
+        with mock.patch.object(p, "send") as said, mock.patch.object(time, "sleep"):
+            self.assertEqual(self.client(self.token, self.url).create(**CREATE)["id"], "9")
+        self.assertIn(" 9 ", next(c.kwargs["say"] for c in said.call_args_list if "say" in c.kwargs))
+        self.assertFalse(api.new_states)
+        self.assertEqual(api.paths()[-1], ("GET", api.collection + "/9"))
+        # The answer to an order that was lost: the server is found, and waited for as well.
+        api.new_states = [api.intermediate if api.intermediate != "migrating" else "initializing", api.running]
+        with mock.patch.object(p, "send"), mock.patch.object(time, "sleep"):
+            self.assertEqual(self.client(self.token, self.url).create(**CREATE)["id"], "9")
+        self.assertFalse(api.new_states)
+        self.assertEqual(len(api.changes()), 1)
 
     def test_failed_lookup_or_write_never_replayed(self):
         api = self.api
@@ -378,11 +482,13 @@ class Hosting:
         self.error("refused", "create", **CREATE)
         self.assertFalse(api.changes())
         for code, kind in [(503, "away"), (429, "busy")]:
-            for method, path, args in [("create", api.collection, CREATE), ("delete", api.deletion[1], {"id": "7"})]:
+            for method, path, args in [("create", api.collection, dict(CREATE, name=str(code))), ("delete", api.deletion[1], {"id": "7"})]:
                 api.calls.clear()
                 verb = "POST" if method == "create" else api.deletion[0]
                 api.fail(verb, path, code, **{"Retry-After": "0"})
                 self.error(kind, method, **args)
+                if method == "create":
+                    self.error("refused", method, **args)
                 self.assertEqual(len(api.changes()), 1)
 
     def test_no_retry_of_power_write_or_echo_of_arguments(self):
@@ -413,3 +519,59 @@ class Hosting:
         self.error("not-found", "revert", id="7", name="copy")
         self.error("not-found", "delete_snapshot", id="7", name="copy")
         self.assertEqual(api.changes(), api.snapshot_calls)
+
+    def test_invisible_order_after_a_cut_is_never_repeated(self):
+        api = self.api
+        api.lose = True
+        self.error("away", "create", **CREATE)
+        self.assertRegex(self.lines[-1]["error"]["text"], r"^Check the [^.]+(console|Console|Panel)[^.]+\.$")
+        api.records.pop()
+        api.lose = False
+        for args in (CREATE, dict(CREATE, offer="changed")):
+            answer = self.ask("create", **args)
+            self.assertEqual(len(api.changes()), 1)
+            self.assertRegex(answer["error"]["text"], "Contabo|DigitalOcean|Hetzner")
+            self.assertIn("If there is none, sign in again and order anew.", answer["error"]["text"])
+
+    def test_repeated_inventory_cannot_rent(self):
+        self.api.records.append(self.api.records[0])
+        self.error("away", "create", **CREATE)
+        self.assertFalse(self.api.changes())
+
+    def test_known_name_stays_used_after_disappearing(self):
+        self.ok("create", **dict(CREATE, name="pear"))
+        self.api.records.pop()
+        self.assertIn("error", self.ask("create", **dict(CREATE, name="pear")))
+        self.assertFalse(self.api.changes())
+
+    def test_new_and_found_servers_must_run(self):
+        api = self.api
+        api.new_states = [api.off]
+        self.assertIn("error", self.ask("create", **CREATE))
+        for state in (api.off, "archive", "deleting", "error"):
+            api.new_states = [state]
+            with self.subTest(state=state):
+                self.assertIn("error", self.ask("create", **CREATE))
+        self.assertEqual(len(api.changes()), 1)
+
+    def test_running_without_an_address(self):
+        self.api.records[1].update(ipConfig=None, additionalIps=[], networks={}, public_net={}, private_net=[])
+        answer = self.ask("create", **dict(CREATE, name="pear"))
+        self.assertIn("address", answer["error"]["text"])
+        self.assertFalse(self.api.changes())
+
+
+class Locking:
+    def test_locked_server_waits(self):
+        api = self.api
+        row = api.records[1]
+        row["locked"] = True
+        client = self.client(self.token, self.url)
+        with mock.patch.object(self.provider, "send"), mock.patch.object(client, "_pause", side_effect=lambda _: row.update(locked=False)) as pause:
+            self.assertEqual(client.create(**dict(CREATE, name="pear"))["id"], "7")
+        pause.assert_called_once()
+        self.assertFalse(api.changes())
+
+    def test_boolean_is_not_an_address(self):
+        for value in (True, False):
+            self.assertIs(self.provider.same_address(value), value)

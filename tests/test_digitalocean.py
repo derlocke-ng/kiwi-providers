@@ -2,7 +2,7 @@ import unittest
 from unittest import mock
 
 from digitalocean import provider
-from tests.hosting import API, Hosting, IP, V6, ECHO, CREATE, ACCESS
+from tests.hosting import API, Hosting, Locking, IP, V6, ECHO, CREATE, ACCESS
 
 DROPLETS = "/v2/droplets"
 DROPLET = DROPLETS + "/7"
@@ -25,6 +25,7 @@ class DropletAPI(API):
     offers = [{"id": "small", "title": "Small", "price": 5, "places": ["EU"], "memory_mb": 2048,
                "disk_gb": 40, "arch": None}]
     pending = total_only = False
+    reset = 9
 
     def record(self, sid, name):
         network = {"v4": [{"ip_address": "10.0.0.%d" % sid, "type": "private"}], "v6": []}
@@ -44,17 +45,21 @@ class DropletAPI(API):
         return {"droplet": row}
 
     def created(self, row):
-        return 202, self.detail(row)
+        # The links are those of the example for 202 at POST /v2/droplets (DigitalOcean-public.v2.yaml).
+        return 202, dict(self.detail(row), links={"actions": [
+            {"id": 7515, "rel": "create", "href": "https://api.digitalocean.com/v2/actions/7515"}]})
 
     def reply(self, method, path, body, params):
         if method == "GET":
             if path == self.tasks:
                 status = "in-progress" if self.pending else "errored" if self.failed else "completed"
                 return 200, {"action": {"id": 88, "status": status, "message": ECHO}}
+            if path == DROPLETS + "/9/actions/7515":
+                return 200, {"action": {"id": 7515, "status": "errored" if self.failed else "completed", "message": ECHO}}
             if path == "/v2/sizes":
                 size = {"slug": "small", "description": "Small", "memory": 2048, "disk": 40,
                         "price_monthly": 5, "regions": ["EU"], "available": True}
-                return 200, self.page([dict(size, available=False), size], params, "sizes")
+                return 200, self.page([dict(size, available=False), dict(size, regions=[]), size], params, "sizes")
             if path == "/v2/snapshots" and params.get("resource_type") == "droplet":
                 rows = [{"id": str(i+70), "resource_type": "droplet", "resource_id": str(i),
                          "name": "copy", "created_at": "2026-12-01"} for i in self.snap_ids]
@@ -67,7 +72,7 @@ class DropletAPI(API):
         return 404, None
 
 
-class TestDigitalOcean(Hosting, unittest.TestCase):
+class TestDigitalOcean(Hosting, Locking, unittest.TestCase):
     provider, client, stub = provider, provider.DigitalOcean, DropletAPI
 
     def test_total_fallback_and_private_address(self):
@@ -84,6 +89,26 @@ class TestDigitalOcean(Hosting, unittest.TestCase):
         self.assertFalse(self.api.changes())
         self.ok("create", **dict(CREATE, ssh_key="aa:bb", image="own-image"))
         self.assertEqual(self.api.changes()[0][2], dict(self.api.create_body, ssh_keys=["aa:bb"], image="own-image"))
+
+    def test_creation_waits_for_the_linked_action(self):
+        self.ok("create", **CREATE)
+        self.assertEqual(self.api.paths()[-2:], [("GET", DROPLETS + "/9/actions/7515"), ("GET", DROPLETS + "/9")])
+        self.api.records.pop()
+        self.api.failed = True
+        self.error("refused", "create", **dict(CREATE, name="second"))
+        self.assertIn("Droplet 9 ", self.lines[0]["say"])
+
+    def test_locked_droplet_is_busy(self):
+        self.api.records[1]["locked"] = True
+        self.assertEqual(self.ok("snapshot_problems", id="7", online=True), ["The server is busy."])
+        for method, args in (("power", {"on": False}), ("snapshot", {"name": "copy"})):
+            self.error("busy", method, id="7", **args)
+        self.assertFalse(self.api.changes())
+
+    def test_ipv6_in_any_spelling(self):
+        # The address is the example of network_v6.ip_address in DigitalOcean-public.v2.yaml.
+        self.api.records[1]["networks"]["v6"][0]["ip_address"] = "2604:a880:0:1010::18a:a001"
+        self.assertEqual(self.ok("find", word="2604:A880:0000:1010:0000:0000:018A:A001")["id"], "7")
 
     def test_pending_action_timeout(self):
         self.api.pending = True

@@ -6,6 +6,7 @@ import email.utils
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import re
 import signal
@@ -17,8 +18,15 @@ import xml.etree.ElementTree as ET
 
 TIMEOUT = 900
 GRACE = 120
+VISIBLE = 60
+# Codes that ask for patience, from the EC2 list of error codes. STS and EC2 use different words for too many requests.
+THROTTLED = ("RequestLimitExceeded", "Throttling", "ThrottlingException")
+BUSY = THROTTLED + ("IncorrectInstanceState", "IncorrectState", "VolumeInUse", "InvalidSnapshot.InUse", "PendingSnapshotLimitExceeded",
+                    "ConcurrentSnapshotLimitExceeded", "SnapshotCreationPerVolumeRateExceeded")
+ENDED = ("shutting-down", "terminated")
 INSTANCE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 AMI = re.compile(r"ami-(?:[0-9a-f]{8}|[0-9a-f]{17})")
+VOLUME = re.compile(r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})")
 # The intersection of the regional EC2 and STS endpoint lists in provider.yaml.
 REGIONS = """
 af-south-1 ap-east-1 ap-east-2 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-south-1 ap-south-2
@@ -28,11 +36,23 @@ eu-west-3 il-central-1 me-central-1 me-south-1 mx-central-1 sa-east-1 sa-west-1 
 us-gov-east-1 us-gov-west-1 us-west-1 us-west-2
 """.split()
 
+CHECK_ORDER = "Check the EC2 console for an existing order under this name, its running state and its IP address."
+
+
+def has_address(addresses):
+    for value in addresses:
+        if isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                if not ipaddress.ip_address(value).is_unspecified:
+                    return True
+    return False
+
 
 class Error(Exception):
-    def __init__(self, kind, message):
+    def __init__(self, kind, message, code=""):
         super().__init__(message)
         self.kind = kind
+        self.code = code  # AWS's own word for it. It never goes into the message.
 
 
 def send(**line):
@@ -117,8 +137,7 @@ def error_kind(status, code):
         return "sign-in"
     if status == 404 or code.endswith(".NotFound"):
         return "not-found"
-    if status in (409, 429) or code in ("IncorrectInstanceState", "IncorrectState", "RequestLimitExceeded",
-                                       "Throttling", "VolumeInUse", "SnapshotInUse"):
+    if status in (409, 429) or code in BUSY:
         return "busy"
     return "away" if status >= 500 or status == 408 else "refused"
 
@@ -171,6 +190,12 @@ def root_volume(item):
 
 class EC2:
     def __init__(self, credentials, api=None):
+        self.login = credentials
+        orders = credentials.get("orders", {})
+        if isinstance(orders, list):  # Earlier tokens only recorded names.
+            orders = {"pending": orders}
+        self.pending = orders.get("pending", [])
+        self.numbers = orders.get("numbers", {})
         keys = ("region", "access_key_id", "secret_access_key", "session_token", "image_id")
         self.credentials = {k: credentials[k] for k in keys if credentials.get(k)}
         self.region = credentials.get("region")
@@ -214,27 +239,33 @@ class EC2:
         with contextlib.closing(conn):
             conn.request("POST", "/", body, headers)
             with conn.getresponse() as r:
-                return r.status, r.getheader("Retry-After"), r.read() if r.status < 500 and r.status != 429 else b""
+                data = r.read() if r.status == 200 else r.read(65536)
+                # A bounded read can return short without raising IncompleteRead.
+                return r.status, r.getheader("Retry-After"), b"" if r.length else data
 
-    def _query(self, action, **params):
+    def _query(self, action, *, order=None, **params):
         identity = action == "GetCallerIdentity"
         version = "2011-06-15" if identity else "2016-11-15"
         body = urllib.parse.urlencode(dict(Action=action, Version=version, **params)).encode()
         read = identity or action.startswith("Describe")
         for attempt in range(4):
             status, wait, data = self._post("sts" if identity else "ec2", body)
-            if read and (status == 429 or 500 <= status < 600) and attempt < 3:
+            code = ""
+            if status != 200:
+                with contextlib.suppress(Error):
+                    code = parse(data).findtext(".//Error/Code") or ""
+            if read and (status == 429 or 500 <= status < 600 or code in THROTTLED) and attempt < 3:
                 self._pause(delay(wait, attempt))
                 continue
             if status != 200:
-                code = ""
-                if data:
-                    with contextlib.suppress(Error):
-                        code = parse(data).findtext(".//Error/Code") or ""
                 kind = error_kind(status, code)
                 if identity and status == 403:
                     kind = "sign-in"
-                raise Error(kind, "AWS declined the request (HTTP %d)." % status)
+                reason = code.strip().removeprefix("Client.")
+                if (order and 400 <= status < 500 and status not in (408, 409, 425, 429)
+                        and reason and reason not in THROTTLED and not reason.startswith(("Idempotent", "Idempotency"))):
+                    self._forget(order)
+                raise Error(kind, "AWS declined the request (HTTP %d)." % status, code)
             root = parse(data)
             if root.tag != action + "Response":
                 raise Error("away", "Unexpected AWS response.")
@@ -274,7 +305,39 @@ class EC2:
         return items[0]
 
     def _live(self):
-        return [i for i in self._instances() if state_of(i) != "terminated"]
+        return [i for i in self._instances() if state_of(i) not in ENDED]
+
+    def _shown(self, ask):
+        """EC2 can leave out a new resource, or deny it, for a while after it made it."""
+        until = time.monotonic() + VISIBLE
+        while True:
+            rows = []
+            try:
+                rows = ask()
+            except Error as e:
+                if e.kind != "not-found":
+                    raise
+            if rows or time.monotonic() >= until:
+                return rows
+            self._pause()
+
+    def _await_running(self, id):
+        while True:
+            rows = self._shown(lambda: self._instances(**{"InstanceId.1": id}))
+            if not rows:
+                raise Error("away", "Instance %s is ordered but EC2 does not show it yet." % id)
+            if len(rows) != 1 or rows[0].findtext("instanceId") != id:
+                raise Error("away", CHECK_ORDER)
+            state = required(rows[0], "instanceState/name")
+            if state == "running":
+                if not has_address(addresses(rows[0])):
+                    self.order_error = None
+                    raise Error("busy", "Instance %s runs without an IP address, so check networking in the EC2 console." % id)
+                return
+            if state != "pending":
+                self.order_error = None
+                raise Error("refused", "Instance %s is not running, so check its state in the EC2 console." % id)
+            self._pause()
 
     def servers(self):
         rows = []
@@ -373,6 +436,10 @@ class EC2:
         for item in self._list("DescribeInstanceTypes", "instanceTypeSet"):
             typ = required(item, "instanceType")
             supported = [a.text for a in item.findall("processorInfo/supportedArchitectures/item")]
+            uses = [u.text for u in item.findall("supportedUsageClasses/item")]
+            # A Mac needs a Dedicated Host, and some types are sold in Capacity Blocks only.
+            if uses and "on-demand" not in uses or supported and all(a.endswith("_mac") for a in supported):
+                continue
             if image_arch and image_arch not in supported:
                 continue
             cpu = image_arch or next((a for a in supported if arch(a)), None)
@@ -380,32 +447,89 @@ class EC2:
                          "disk_gb": size, "price": None, "arch": arch(cpu), "places": [self.region]})
         return rows
 
+    def _save_orders(self):
+        # Kiwi saves token updates even if this process loses the reply to the order.
+        self.login = dict(self.login, orders={"pending": self.pending, "numbers": self.numbers})
+        send(token=self.login)
+
+    def _forget(self, name):
+        self.order_error = None
+        self.pending = [n for n in self.pending if n != name]
+        self._save_orders()
+
+    def _remember(self, name, found):
+        self.order_error = CHECK_ORDER
+        if name not in self.pending:
+            self.pending = self.pending + [name]
+            self._save_orders()
+        elif not found:
+            self.order_error = None
+            raise Error("refused", CHECK_ORDER + " If there is none, sign in again and order anew.")
+
+    def _client_token(self, name):
+        number = self.numbers.get(name, 0)
+        prefix = "kiwi/" if not number else "kiwi/%d/" % number
+        return hashlib.sha256((prefix + self.region + "/" + name).encode()).hexdigest()
+
+    def _matches(self, item, name, token):
+        # An earlier termination can remain visible even after ordering a replacement.
+        return (item.findtext("clientToken") == token or
+                (tag(item, "Name") == name and (not self.numbers.get(name) or state_of(item) not in ENDED)))
+
     def create(self, name, offer, place, user_data="", ssh_key=""):
         if (not isinstance(name, str) or not name.strip() or place != self.region
                 or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+", offer)):
             raise Error("refused", "Supply a name, instance type and the signed-in region.")
-        matches = [i for i in self._live() if tag(i, "Name") == name]
-        if len(matches) > 1:
-            raise Error("refused", "Multiple EC2 instances have that name.")
+        token = self._client_token(name)
+        self.order_error = CHECK_ORDER
+        known = self._instances()
+        if len({instance_id(required(i, "instanceId")) for i in known}) != len(known):
+            raise Error("away", CHECK_ORDER)
+        matches = [i for i in known if self._matches(i, name, token)]
         if matches:
-            return {"id": instance_id(required(matches[0], "instanceId"))}
-        if not self.image:
-            raise Error("refused", "Select an AMI when signing in before creating an instance.")
-        # Regional idempotency even while the Name tag is not yet visible to DescribeInstances.
-        token = hashlib.sha256(("kiwi/" + self.region + "/" + name).encode()).hexdigest()
-        params = tags("instance", [("Name", name)])
-        if user_data:
-            params["UserData"] = base64.b64encode(user_data.encode()).decode()
-        if ssh_key:
-            params["KeyName"] = ssh_key
-        result = self._query("RunInstances", ClientToken=token, MinCount=1, MaxCount=1,
-                             ImageId=self.image, InstanceType=offer, **params)
-        return {"id": instance_id(required(result, "instancesSet/item/instanceId"))}
+            self._remember(name, True)
+            if len(matches) != 1 or tag(matches[0], "Name") != name:
+                raise Error("refused", CHECK_ORDER)
+            item = matches[0]
+        else:
+            self.order_error = None
+            if not self.image:
+                raise Error("refused", "Select an AMI when signing in before creating an instance.")
+            params = tags("instance", [("Name", name)])
+            if user_data:
+                params["UserData"] = base64.b64encode(user_data.encode()).decode()
+            if ssh_key:
+                params["KeyName"] = ssh_key
+            self._remember(name, False)
+            result = self._query("RunInstances", order=name, ClientToken=token, MinCount=1, MaxCount=1,
+                                 ImageId=self.image, InstanceType=offer, **params)
+            item, = items(result, "instancesSet")
+        sid = instance_id(required(item, "instanceId"))
+        send(say="Instance %s is ordered. Checking whether it runs." % sid)
+        if item.findtext("instanceState/name") in ENDED:
+            self.order_error = None
+            raise Error("refused", "Instance %s has ended, so check its launch history in the EC2 console." % sid)
+        self._await_running(sid)
+        return {"id": sid}
 
     def delete(self, id):
-        result = self._query("TerminateInstances", **{"InstanceId.1": instance_id(id)})
+        item = self._instance(id)
+        name = tag(item, "Name")
+        root = root_volume(item)
+        for disk in item.findall("blockDeviceMapping/item/ebs"):
+            if disk.findtext("status") == "detached" or disk.findtext("deleteOnTermination") == "false":
+                continue
+            volume = required(disk, "volumeId")
+            if volume != root:
+                if not VOLUME.fullmatch(volume):
+                    raise Error("refused", "EC2 did not identify the attached volume.")
+                raise Error("refused", "Check DeleteOnTermination for volume %s in the EC2 console before terminating." % volume)
+        result = self._query("TerminateInstances", **{"InstanceId.1": id})
         if required(result, "instancesSet/item/instanceId") != id:
             raise Error("away", "EC2 did not confirm termination for this instance.")
+        if name and self._matches(item, name, self._client_token(name)):
+            self.numbers = {**self.numbers, name: self.numbers.get(name, 0) + 1}
+            self._forget(name)
 
     def snapshots(self, id):
         params = {"Owner.1": "self", "Filter.1.Name": "tag:kiwi:instance", "Filter.1.Value.1": instance_id(id)}
@@ -447,7 +571,7 @@ class EC2:
         sid = required(created, "snapshotId")
         send(say="Waiting for the EBS snapshot.")
         while True:
-            rows = self._list("DescribeSnapshots", "snapshotSet", **{"SnapshotId.1": sid, "Owner.1": "self"})
+            rows = self._shown(lambda: self._list("DescribeSnapshots", "snapshotSet", **{"SnapshotId.1": sid, "Owner.1": "self"}))
             if len(rows) != 1 or rows[0].findtext("snapshotId") != sid:
                 raise Error("away", "EC2 did not confirm the new snapshot.")
             status = required(rows[0], "status")
@@ -467,6 +591,8 @@ class EC2:
         item = self._instance(id)
         if state_of(item) != "on" or not root_volume(item):
             raise Error("refused", "Root replacement requires a running EBS-backed instance.")
+        if not VOLUME.fullmatch(root_volume(item)):
+            raise Error("refused", "EC2 did not identify the root volume.")
         snap = self._named(id, name)
         if snap["state"] != "completed":
             raise Error("busy", "The snapshot is not ready.")
@@ -475,12 +601,13 @@ class EC2:
         task = required(response, "replaceRootVolumeTask/replaceRootVolumeTaskId")
         send(say="Waiting for the EC2 root volume replacement.")
         while True:
-            rows = self._list("DescribeReplaceRootVolumeTasks", "replaceRootVolumeTaskSet",
-                              **{"ReplaceRootVolumeTaskId.1": task})
+            rows = self._shown(lambda: self._list("DescribeReplaceRootVolumeTasks", "replaceRootVolumeTaskSet",
+                                                  **{"ReplaceRootVolumeTaskId.1": task}))
             if len(rows) != 1 or rows[0].findtext("replaceRootVolumeTaskId") != task:
                 raise Error("away", "EC2 did not return the root volume task.")
             state = required(rows[0], "taskState")
             if state == "succeeded":
+                send(say="The old root volume %s stays and costs money until you delete it." % root_volume(item))
                 return
             if state not in ("pending", "in-progress"):
                 raise Error("refused", "EC2 failed to replace the root volume.")
@@ -493,6 +620,7 @@ class EC2:
 
 
 def main():
+    client = None
     try:
         q = json.loads(sys.stdin.readline())
         method, args = q["do"], q.get("args", {})
@@ -502,11 +630,14 @@ def main():
         client = EC2(args if login else q.get("token", {}), q.get("api"))
         send(ok=getattr(client, method)(**({} if login else args)))
     except Error as e:
-        send(error={"kind": e.kind, "text": str(e)})
+        kind, message = e.kind, str(e)
     except (OSError, http.client.HTTPException):
-        send(error={"kind": "away", "text": "No complete answer from AWS."})
+        kind, message = "away", "No complete answer from AWS."
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
-        send(error={"kind": "refused", "text": "Check the question and the AWS response."})
+        kind, message = "refused", "Check the question and the AWS response."
+    else:
+        return
+    send(error={"kind": kind, "text": getattr(client, "order_error", None) or message})
 
 
 if __name__ == "__main__":

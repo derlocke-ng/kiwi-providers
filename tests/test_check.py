@@ -140,8 +140,41 @@ class TestCheck(unittest.TestCase):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "environment"):
                 check.folder(self.folder)
 
+    def test_an_order_is_waited_for(self):
+        for create, extra, good in (("return self.order()", "return 1", False), ("return self.order()", "self._wait_for(1)", True),
+                                    ("self._await_ready(1)", "return 1", True), ("return _wait_for(1)", "return 1", False)):
+            tree = check.ast.parse("class Cloud:\n    def create(self):\n        %s\n    def order(self):\n        %s\n"
+                                   "    def _wait_for(self, x): pass\n    def _await_ready(self, x): pass\n" % (create, extra))
+            with self.subTest(create=create, extra=extra):
+                if good:
+                    check.habits(tree)
+                else:
+                    with self.assertRaisesRegex(ValueError, "_wait or _await"):
+                        check.habits(tree)
+
+    def test_a_server_is_found_by_its_id_first(self):
+        by_name = "for row in self.servers():\n            if row['name'] == word:\n                return row"
+        by_id = "if word.isdecimal():\n            return self.server(word)\n        "
+        check.habits(check.ast.parse("def find(self, word):\n        " + by_id + by_name))
+        for body in (by_name, by_name + "\n        " + by_id):
+            with self.assertRaisesRegex(ValueError, "ID first"):
+                check.habits(check.ast.parse("def find(self, word):\n        " + body))
+
     def test_the_upload_probe_has_a_file(self):
         self.program.write_text('import json, sys\nfrom pathlib import Path\nq = json.load(sys.stdin)\n'
                                 'print(json.dumps({"ok": Path(q["args"]["file"]).is_file()}))')
         question = {"do": "upload", "args": check.GROUPS["media"]["upload"]}
         self.assertEqual(check.ask(self.program, question), {"ok": True})
+
+    def test_wait_on_one_branch_is_not_enough(self):
+        for body in ("if match: return match\n        self._wait()", "if not match: self._wait()\n        return match",
+                     "return match\n        self._wait()", "if match: return self._wait()\n        return match"):
+            tree = check.ast.parse("class Cloud:\n    def create(self):\n        %s\n    def _wait(self): pass" % body)
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "_wait or _await"):
+                check.habits(tree)
+
+    def test_other_class_cannot_hide_a_bad_create(self):
+        bad = "class A:\n    def create(self): return 1\n"
+        good = "class B:\n    def create(self): return self._wait()\n    def _wait(self): pass\n"
+        with self.assertRaisesRegex(ValueError, "_wait or _await"):
+            check.habits(check.ast.parse(bad + good))

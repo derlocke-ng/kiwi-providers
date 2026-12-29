@@ -4,7 +4,7 @@ These are plug-ins for kiwi-server. Each folder is one place outside your networ
 
 **kiwi-server does not use this repository yet.** It has netcup built in today. The step that lets it load these folders comes next. From then on it ships with the plug-ins that were reviewed for its release and never loads one from elsewhere.
 
-*Untested* means: written from the provider's official API description and tested against a local stand-in, never against a real account. Do you have an account at one of them? Tell us in an issue what worked and what did not, without tokens or addresses.
+*Untested* means: written from the provider's official API description, compared with it once more on 29 December 2026 and tested against a local stand-in, never against a real account. It stays until somebody ran the plug-in with an account. Do you have an account at one of them? Tell us in an issue what worked and what did not, without tokens or addresses.
 
 | Provider | State | What you can do |
 |---|---|---|
@@ -13,7 +13,7 @@ These are plug-ins for kiwi-server. Each folder is one place outside your networ
 | [DigitalOcean](digitalocean/) | Untested | Find, rent or delete a Droplet. Change power. Use snapshots. |
 | [Contabo](contabo/) | Untested | Find, rent or cancel an instance. Change power. Use snapshots and rescue. |
 | [Amazon EC2](aws/) | Untested | Find, rent or terminate an instance. Change power. Take and restore root disk snapshots. |
-| [IONOS Cloud](ionos/) | Untested | Find a server in a datacenter. Change power and boot device. Rent a server from a template or delete it. |
+| [IONOS Cloud](ionos/) | Untested | Find a server in a datacenter. Change power and boot device. Rent a Cube or delete a server. |
 
 Rent the server at netcup first. The plug-in cannot create it. It uses the [Server Control Panel API](https://www.servercontrolpanel.de/scp-core/api/v1/openapi). For an upload, SCP gives it a signed address for one PUT. Only the image goes there.
 
@@ -30,7 +30,7 @@ python3 tests/check.py
 python3 -m unittest discover -s tests
 ```
 
-The check asks every method, including the ones left out of `can`. It looks for environment reads. It checks where the program writes during each call. Review new code before running it. The check cannot isolate an untrusted program.
+The check asks every method, including the ones left out of `can`. Each successful path through `create` must call a method whose name starts with `_wait` or `_await`. The check recognizes simple branches and helper calls. Tests must verify the states and addresses. If it has a method `find`, that has to look for the server's ID before any name, with `return self.server(...)`. It looks for environment reads. It checks where the program writes during each call. Review new code before running it. The check cannot isolate an untrusted program.
 
 ## One question per process
 
@@ -44,7 +44,7 @@ echo '{"do":"account","args":{},"token":{"name":"pear"}}' | python3 _template/pr
 Read one JSON object from standard input. Each output line is a JSON object. Flush each line. A test can set `api` in the question to point to a local server.
 
 - Send progress as `{"say":"powering off"}`.
-- On renewal, send the new token on its own line immediately. For example, `{"token":{"name":"pear"}}`. kiwi-server saves it even if the call later fails.
+- On renewal, send the new token on its own private line immediately. For example, `{"token":{"name":"pear"}}`. kiwi-server saves it even if the call later fails.
 - End with the result in `ok` or an error such as `{"error":{"kind":"busy","text":"The server is busy."}}`. Use `{"ok":null}` for a successful action with no result.
 - Error kinds are `sign-in`, `not-found`, `busy`, `refused`, `away` and `not-able`. Use `not-able` for a method the provider does not have.
 
@@ -59,7 +59,12 @@ Use named arguments. A server ID is text. For example, `{"do":"state","args":{"i
 - `servers` returns rows with `id`, `name`, `address` and `label`.
 - `find` and `server` return `id`, `name`, `addresses`, `state`, `arch`, `memory_mb`, `disks` and the original record in `raw`. Each disk has a `name`, a `size_gb` and a `key` that kiwi-server can compare before erasing it.
 - `power` waits for the requested state. `upload` reads the file in pieces and checks the SHA-256 of the bytes sent.
-- `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`.
+- `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`. A value that the provider's API does not name is `null`. Never order something without a price before the person has seen it at the provider.
+- `create` names the ID of the new server in its first progress line where the provider gives it before the server runs. Treat the order as billable even if a later check fails. Success requires a running server with an IP address. A private IP counts. This check does not test reachability.
+
+The five rental plug-ins remember names in the private token. They send a token update before placing an order or accepting an existing match. Save it immediately, even on failure, and serialize calls using the latest token. Keep the token out of logs. A definite refusal of the order itself or a successful `delete` releases the name. A complete HTTP 4xx response to the order counts as a refusal except for 408, 409, 425 and 429. EC2 also requires a readable error code and treats throttling and idempotency errors as uncertain. A failure during a later check keeps the name reserved.
+
+If a remembered name disappears, `create` stops. Check the provider console for the original order. If there is none, sign in again and order anew. A fresh login, an older token or simultaneous calls can lose this history. A plug-in cannot detect a past order that is absent from both its token and the provider's inventory.
 
 | Group | Calls |
 |---|---|
