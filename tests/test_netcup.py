@@ -166,7 +166,7 @@ class TestNetcup(unittest.TestCase):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         s = self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         s.url = "http://127.0.0.1:%d" % s.server_port
-        s.servers = [{"id": 7, "name": "v2202", "hostname": "crumble.internal", "nickname": "crumble"}]
+        s.servers = [{"id": 7, "name": "v2202", "hostname": "pear.internal", "nickname": "pear"}]
         s.ips, s.disk = [{"ip": "203.0.113.9"}, {"ip": "203.0.113.10"}], dict(DISK)
         s.state, s.states, s.tasks, s.calls, s.pending = "RUNNING", [], [], [], []
         s.drive, s.stored, s.snaps, s.rescue = {"isoAttached": False}, [], [], False
@@ -242,18 +242,18 @@ class TestNetcup(unittest.TestCase):
         self.assertEqual(len(self.lines), 1)
 
     def test_list_find_and_probe(self):
-        self.assertEqual(self.ok("servers"), [{"id": "7", "name": "crumble", "address": "203.0.113.9", "label": "crumble · v2202 · 203.0.113.9"}])
+        self.assertEqual(self.ok("servers"), [{"id": "7", "name": "pear", "address": "203.0.113.9", "label": "pear · v2202 · 203.0.113.9"}])
         self.assertEqual(len([q for q in self.api.calls if q[1] == AUTH + "/token"]), 1)
         server = self.ok("server", id="7")
         self.assertEqual(server["raw"]["id"], 7)
-        self.assertEqual((server["id"], server["name"], server["arch"], server["memory_mb"], server["state"]), ("7", "crumble", "AMD64", 2048, "on"))
+        self.assertEqual((server["id"], server["name"], server["arch"], server["memory_mb"], server["state"]), ("7", "pear", "AMD64", 2048, "on"))
         self.assertEqual(server["addresses"], ["203.0.113.9", "203.0.113.10"])
-        for word in ("7", "crumble", "crumble.internal", "v2202", "203.0.113.9"):
+        for word in ("7", "pear", "pear.internal", "v2202", "203.0.113.9"):
             self.assertEqual(self.ok("find", word=word), server)
         self.assertIn(("GET", API + "/servers?ip=203.0.113.9", None), self.api.calls)
         self.assertIn("names no netcup server", self.error("not-found", "find", word="absent"))
         self.api.servers *= 2
-        self.assertIn("names 2 netcup servers", self.error("not-found", "find", word="crumble"))
+        self.assertIn("names 2 netcup servers", self.error("not-found", "find", word="pear"))
         self.api.ips = []
         self.assertEqual(self.ok("servers"), [])
 
