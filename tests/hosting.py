@@ -88,7 +88,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(200, api.detail(record))
         return self.send(*api.reply(method, path, body, params))
 
-    do_GET = do_POST = do_DELETE = serve
+    do_GET = do_POST = do_PUT = do_DELETE = serve
 
 
 class API:

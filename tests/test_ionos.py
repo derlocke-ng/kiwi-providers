@@ -96,7 +96,7 @@ class TestIonos(Cloud, unittest.TestCase):
     inventory, rent, create = ("GET", SERVERS), ("POST", SERVERS), CREATE
     other_offer = OTHER
     sid, bad_ids = SID, (SERVER, "dc/" + SERVER, DC + "/id", SID.replace("a", "g"))
-    groups = {"servers", "power", "create"}
+    groups = {"servers", "power", "create", "reinstall"}
     before_delete = 3
 
     def setUp(self):
@@ -155,6 +155,13 @@ class TestIonos(Cloud, unittest.TestCase):
     def test_boolean_nic_value_is_not_an_address(self):
         self.api.pages[PATH + "/nics"][1]["properties"]["ips"] = [True]
         self.error("not-found", "find", word="0.0.0.1")
+
+    def test_without_a_network_card_it_says_so(self):
+        self.api.pages[PATH + "/nics"] = []
+        d = self.ok("server", id=SID)
+        self.assertEqual((d["addresses"], d["note"]), ([], provider.NO_CARD))
+        self.api.pages[PATH + "/nics"] = [{"id": NEW, "properties": {"ips": None}}]
+        self.assertNotIn("note", self.ok("server", id=SID))
 
     def test_power_checks_request_then_vm_and_busy(self):
         s = self.api

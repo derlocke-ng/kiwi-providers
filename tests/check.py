@@ -25,6 +25,7 @@ GROUPS = {
     "snapshots": {"snapshots": ID, "snapshot": dict(NAMED, description="", online=True), "snapshot_problems": dict(ID, online=True),
                   "revert": NAMED, "delete_snapshot": NAMED},
     "rescue": {"rescue": ID, "rescue_on": ID, "rescue_off": ID},
+    "reinstall": {"reinstall_ready": ID, "reinstall": dict(ID, start={"cloud-init": "#!/bin/bash\n", "ignition": "{}", "public": "ssh-ed25519 AAAA"})},
     "create": {"offers": {}, "create": dict(name="example", offer="small", place="here", user_data="", ssh_key=""), "delete": ID},
 }
 KINDS = ("sign-in", "not-found", "busy", "refused", "away", "not-able")
@@ -66,8 +67,8 @@ def manifest(folder):
     path = folder / "provider.yaml"
     need(path.is_file(), "missing provider.yaml")
     d = read(path)
-    keys = set("name title version kind status sign_in fields can api".split())
-    need(set(d) == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
+    keys = set("name title version kind status sign_in fields ids iso can api".split())
+    need(set(d) - {"reinstall"} == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
     need(d["name"] == folder.name, "name must match the folder")
     need(text(d["title"]), "missing title")
     need(text(d["version"]) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", d["version"]), "use a version like 1.0.0")
@@ -83,6 +84,23 @@ def manifest(folder):
         need(f["key"] not in seen, "duplicate sign-in field")
         seen.add(f["key"])
     need(isinstance(can, list) and all(text(g) and g in GROUPS for g in can) and len(set(can)) == len(can), "check can")
+    try:
+        need(text(d["ids"]) and re.compile(d["ids"]).groups == 0, "check ids")
+    except re.error:
+        need(False, "check ids")
+    iso = d["iso"]
+    if d["kind"] == "hosting":
+        need(isinstance(iso, dict) and set(iso) == {"way", "how", "cost"} and all(isinstance(v, str) for v in iso.values()), "check iso")
+        need(len(iso["way"]) <= 50 and (not iso["way"] or iso["way"].startswith("ISO ")), "iso: way is at most 50 characters and starts with ISO")
+        need(all(len(iso[k]) <= 140 and (not iso[k] or iso[k].endswith(".")) for k in ("how", "cost")) and iso["how"], "iso: how and cost are sentences")
+        need(iso["way"] or not iso["cost"], "iso: no way, no cost")
+        # Where it was read, and when: a company changes this without telling anybody.
+        above = path.read_text(encoding="utf-8").split("\niso: ")[0].rpartition("\n")[2]
+        need(re.fullmatch(r"# https://\S+.*, read \d{4}-\d\d-\d\d", above), "iso: name the page and the day above it")
+    else:
+        need(iso is None, "iso is for hosting")
+    if "reinstall" in d:        # what the question before a reinstall says besides, such as a cost
+        need("reinstall" in can and text(d["reinstall"]) and len(d["reinstall"]) <= 140 and d["reinstall"].endswith("."), "reinstall is a sentence")
     addresses = d["api"] if isinstance(d["api"], list) else [d["api"]]
     for address in addresses:
         need(text(address) and not re.search(r"\s", address), "check api")
@@ -132,7 +150,7 @@ def ask(program, question):
     lines = [json.loads(line) for line in result.stdout.splitlines()]
     need(lines and all(isinstance(line, dict) and len(line) == 1 for line in lines), "expected one object per line")
     for line in lines[:-1]:
-        need(text(line.get("say")) or isinstance(line.get("token"), dict), "expected say or token before the answer")
+        need(text(line.get("say")) or text(line.get("made")) or isinstance(line.get("token"), dict), "expected say, made or token before the answer")
     answer = lines[-1]
     if "ok" not in answer:
         e = answer.get("error")

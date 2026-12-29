@@ -86,6 +86,24 @@ def retry_delay(headers, attempt):
     return 2 ** attempt
 
 
+RESCUE_LOGIN = "Log in with the SSH key this instance has at Contabo."
+
+
+def sentence(raw, private):
+    """The company's own sentence about a refusal, as " It said: …": message, text or a list. Nothing where it could hold a login."""
+    try:
+        said = json.loads(raw)
+        words = said["message"] if isinstance(said["message"], list) else [said["message"]]
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return ""
+    text = " ".join("".join(c if c.isprintable() else " " for c in " ".join(w for w in words if isinstance(w, str))).split())
+    if any(isinstance(p, str) and p and p in text for p in private) or re.search(r"(?i)authorization\s*:|\b(bearer|basic)\s+\S{12,}", text):
+        return ""
+    # (a long run of characters is what we sent, or a key: never a word of the reason)
+    text = re.sub(r"\S{49,}", "…", text)
+    return " It said: " + (text if len(text) <= 200 else text[:199] + "…") if text else ""
+
+
 class Contabo:
     def __init__(self, token, api=None):
         self.base = (api or BASE).rstrip("/")
@@ -130,7 +148,7 @@ class Contabo:
                 conn.request(method, u.path + path, data, headers)
                 with conn.getresponse() as r:
                     # A truncated POST reply cannot confirm a refusal.
-                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
+                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else r.read(65536)
         finally:
             if hasattr(signal, "setitimer"):
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -159,7 +177,7 @@ class Contabo:
                 kind = "away"
             if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
                 self._forget(order)
-            raise Error(kind, "The API returned HTTP %d." % status)
+            raise Error(kind, "The API returned HTTP %d.%s" % (status, sentence(raw, [self.access, *self.credentials.values()])))
 
     def _check_login(self):
         for key in FIELDS:
@@ -201,10 +219,10 @@ class Contabo:
             result.update(id=str(records[0]["customerId"]), tenant=records[0]["tenantId"])
         return result
 
-    def _list(self, path):
+    def _list(self, path, **filters):
         page, count = 1, 0
         while True:
-            result = self._api("GET", path, page=page)
+            result = self._api("GET", path, page=page, **filters)
             rows, info = result["data"], result["_pagination"]
             if not isinstance(rows, list) or info["page"] != page:
                 raise Error("away", "Invalid page in the API response.")
@@ -232,20 +250,28 @@ class Contabo:
         ips.extend((item.get("v4") or {}).get("ip") for item in record.get("additionalIps") or [])
         return [ip for ip in ips if ip]
 
+    def _network(self, record):
+        """Its servers have their addresses written into them, without DHCP:
+        https://help.contabo.com/en/support/solutions/articles/103000341711, read 2026-12-29. The DNS servers are the page's."""
+        v4 = (record.get("ipConfig") or {}).get("v4") or {}
+        if not (v4.get("ip") and v4.get("gateway") and v4.get("netmaskCidr")):
+            return None
+        return {"address": "%s/%d" % (v4["ip"], int(v4["netmaskCidr"])), "gateway": v4["gateway"], "dns": ["8.8.8.8", "8.8.4.4"]}
+
     def _describe(self, record):
         sid = number(record["instanceId"])
         size = record["diskMb"] / 1024
         return {"id": sid, "name": record.get("displayName") or record["name"], "addresses": self._addresses(record),
-                "state": self._state(record), "arch": None, "memory_mb": record["ramMb"],
+                "state": self._state(record), "arch": None, "memory_mb": record["ramMb"], "login": record.get("defaultUser"),
                 "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("createdDate"), size]}],
-                "raw": record}
+                "network": self._network(record), "raw": record}
 
     def servers(self):
         rows = []
         for record in self._list(COLLECTION):
             server = self._describe(record)
             address = next(iter(server["addresses"]), "")
-            rows.append({"id": server["id"], "name": server["name"], "address": address,
+            rows.append({"id": server["id"], "name": server["name"], "address": address, "login": server["login"],
                          "label": " · ".join(filter(None, (server["name"], address)))})
         return rows
 
@@ -279,7 +305,7 @@ class Contabo:
     def state(self, id):
         return self._state(self._get(id))
 
-    def _await_ready(self, id):
+    def _await_ready(self, id, *on_the_way):
         while True:
             row = self._get(id)
             if row.get("cancelDate"):
@@ -289,7 +315,7 @@ class Contabo:
                     self.order_error = None
                     raise Error("busy", "Instance %s runs without an IP address, so check the Contabo Customer Control Panel." % id)
                 return
-            if row["status"] not in ("provisioning", "installing", "uninstalled", "unknown"):
+            if row["status"] not in ("provisioning", "installing", "uninstalled", "unknown") + on_the_way:
                 self.order_error = None
                 raise Error("busy", "Instance %s is not running, so check the order in the Contabo Customer Control Panel." % id)
             self._pause(POLL_SECONDS)
@@ -344,13 +370,15 @@ class Contabo:
 
     def rescue_on(self, id):
         server = self._get(id)
+        entered = {"active": True, "password": None, "note": RESCUE_LOGIN}
         if server["status"] == "rescue":
-            return
+            return entered
         if self._state(server) not in ("on", "off"):
             raise Error("busy", "The instance is busy.")
         keys = server.get("sshKeys")
         self._action(id, "rescue", {"sshKeys": keys} if keys else {})
         self._await_state(id, "rescue")
+        return entered
 
     def rescue_off(self, id):
         if self.state(id) == "rescue":
@@ -412,6 +440,41 @@ class Contabo:
 
     def delete_snapshot(self, id, name):
         self._api("DELETE", self._snapshot_path(id, self._snapshot(id, name)))
+
+    def _system(self):
+        """The ID of its newest Debian image. The list also has images with an application on them."""
+        found = {}
+        for image in self._list("/compute/images", standardImage="true"):
+            match = re.fullmatch(r"debian[- ]?([0-9]+)(?: \((?:bullseye|bookworm|trixie|forky|duke)\))?", str(image.get("name")).strip().lower())
+            if match and image.get("standardImage") is True:
+                found.setdefault(int(match[1]), image["imageId"])
+        if not found:
+            raise Error("not-found", "Contabo lists no Debian image, so nothing was erased.")
+        return found[max(found)]
+
+    def reinstall_ready(self, id):
+        """What stops a reinstall, found before anything is erased. Back: the image it takes."""
+        before = self._get(id)
+        if before.get("cancelDate"):
+            raise Error("refused", "The instance is cancelled, so nothing was erased.")
+        if self._state(before) not in ("on", "off"):
+            raise Error("busy", "The instance is busy, so nothing was erased.")
+        return self._system()
+
+    def reinstall(self, id, start):
+        # https://api.contabo.com/, reinstallInstance (imageId, userData, defaultUser), read 2026-12-29
+        script = start["cloud-init"]
+        if not script:
+            raise Error("refused", "The start configuration is empty.")
+        image = self.reinstall_ready(id)
+        send(say="reinstalling the instance with Debian")
+        reply = unique(self._api("PUT", COLLECTION + "/" + id, {"imageId": image, "userData": script, "defaultUser": "root"})["data"])
+        if number(reply["instanceId"]) != id:
+            raise Error("away", "Contabo did not confirm the reinstall of this instance.")
+        # The status can still be the one from before, and "stopped" on the way (its description names no order of them, read
+        # 2026-12-29). Kiwi checks the new system itself at its first login.
+        self._pause(POLL_SECONDS)
+        self._await_ready(id, "stopped")
 
     def offers(self):
         result = {pid: {"id": pid, "title": title, "price": None, "memory_mb": None, "disk_gb": disk, "arch": None,

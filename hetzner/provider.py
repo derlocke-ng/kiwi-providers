@@ -19,6 +19,7 @@ PREFIX = "/v1"
 COLLECTION = "/servers"
 TASK_TIMEOUT = 900
 GRACE_SECONDS = 60
+SYSTEM = "debian-13"           # what reinstall() starts from
 POLL_SECONDS = 2
 
 CHECK_ORDER = "Check the Hetzner Cloud Console for an existing order under this name, its running state and its IP address."
@@ -82,6 +83,21 @@ def retry_delay(headers, attempt):
     return 2 ** attempt
 
 
+def sentence(raw, private):
+    """The company's own sentence about a refusal, as " It said: …": error.message. Nothing where it could hold a login."""
+    try:
+        said = json.loads(raw)
+        words = [said["error"]["message"]]
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return ""
+    text = " ".join("".join(c if c.isprintable() else " " for c in " ".join(w for w in words if isinstance(w, str))).split())
+    if any(isinstance(p, str) and p and p in text for p in private) or re.search(r"(?i)authorization\s*:|\b(bearer|basic)\s+\S{12,}", text):
+        return ""
+    # (a long run of characters is what we sent, or a key: never a word of the reason)
+    text = re.sub(r"\S{49,}", "…", text)
+    return " It said: " + (text if len(text) <= 200 else text[:199] + "…") if text else ""
+
+
 class Hetzner:
     def __init__(self, token, api=None):
         self.login = token
@@ -123,7 +139,7 @@ class Hetzner:
                 conn.request(method, u.path + path, data, headers)
                 with conn.getresponse() as r:
                     # A truncated POST reply cannot confirm a refusal.
-                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
+                    return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else r.read(65536)
         finally:
             if hasattr(signal, "setitimer"):
                 signal.setitimer(signal.ITIMER_REAL, 0)
@@ -151,7 +167,7 @@ class Hetzner:
                 kind = "away"
             if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
                 self._forget(order)
-            raise Error(kind, "The API returned HTTP %d." % status)
+            raise Error(kind, "The API returned HTTP %d.%s" % (status, sentence(raw, [self.access])))
 
     def _token(self):
         if not isinstance(self.access, str) or not re.fullmatch(r"[!-~]+", self.access):
@@ -222,7 +238,8 @@ class Hetzner:
         size = record.get("primary_disk_size", plan["disk"])
         return {"id": sid, "name": record["name"], "addresses": self._addresses(record),
                 "state": self._state(record), "arch": self._arch(plan), "memory_mb": int(plan["memory"] * 1024),
-                "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("created"), size]}],
+                "disks": [{"name": "primary", "size_gb": size, "key": [sid, record.get("created"), size]}]
+                + [{"name": "volume %s" % v, "size_gb": None, "key": str(v)} for v in record.get("volumes") or []],
                 "raw": record}
 
     def servers(self):
@@ -418,6 +435,28 @@ class Hetzner:
     def delete_snapshot(self, id, name):
         image = self._snapshot(id, name)
         self._api("DELETE", "/images/" + number(image["id"]))
+
+    def reinstall_ready(self, id):
+        """What stops a rebuild, found before anything is erased."""
+        record = self._get(id)
+        if record.get("locked"):
+            raise Error("busy", "The server is locked.")
+        if (record.get("protection") or {}).get("rebuild"):
+            raise Error("refused", "The server is protected against a rebuild, so nothing was erased. Turn that off at Hetzner first.")
+        # Either would start instead of the new system.
+        if record.get("iso") is not None:
+            raise Error("refused", "An ISO is attached to the server, so nothing was erased. Detach it at Hetzner first.")
+
+    def reinstall(self, id, start):
+        # https://docs.hetzner.cloud/cloud.spec.json, rebuild (image, user_data), read 2026-12-29
+        script = start["cloud-init"]
+        if not script or len(script.encode()) > 32768:
+            raise Error("refused", "The start configuration is empty or too long.")
+        self.reinstall_ready(id)
+        self.rescue_off(id)
+        send(say="rebuilding the server with Debian 13")
+        self._action(id, "rebuild", {"image": SYSTEM, "user_data": script})
+        self._await_ready(id)
 
     def offers(self):
         # A new server gets an IPv4 address, which Hetzner bills separately. The price here has both.
