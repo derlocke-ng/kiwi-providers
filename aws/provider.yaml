@@ -4,7 +4,7 @@ version: 0.1.0
 kind: hosting
 status: untested
 sign_in: keys
-fields: [{"key": "access_key_id", "title": "Access key ID", "secret": false, "help": "Identify the AWS access key."}, {"key": "secret_access_key", "title": "Secret access key", "secret": true, "help": "Use the secret for that key."}, {"key": "session_token", "title": "Session token", "secret": true, "help": "Required for temporary credentials. Otherwise leave empty."}, {"key": "region", "title": "Region", "secret": false, "help": "Choose a listed AWS region, for example eu-central-1."}, {"key": "image_id", "title": "AMI ID", "secret": false, "help": "Regional ami-… for new instances. Leave empty unless creating servers."}]
+fields: [{"key": "access_key_id", "title": "Access key ID", "secret": false, "help": "In AWS under IAM: your user, Security credentials."}, {"key": "secret_access_key", "title": "Secret access key", "secret": true, "help": "AWS shows it once, when the key is made."}, {"key": "session_token", "title": "Session token", "secret": true, "help": "Only for temporary keys."}, {"key": "region", "title": "Region", "secret": false, "help": "Where your servers are, for example eu-central-1."}]
 ids: "i-[0-9a-f]+"
 # https://docs.aws.amazon.com/vm-import/latest/userguide/prerequisites.html, read 2026-12-29
 iso: {"way": "", "how": "Amazon EC2 takes no ISO of a Linux system, only disk images.", "cost": ""}
