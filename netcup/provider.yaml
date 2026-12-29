@@ -6,6 +6,8 @@ status: untested
 sign_in: code
 fields: []
 ids: "[1-9][0-9]*"
+# https://www.servercontrolpanel.de/scp-core/api/v1/openapi, read 2026-12-29
+iso: {"way": "ISO uploaded over the API", "how": "An ISO is uploaded over netcup's API and attached to the server.", "cost": ""}
 can: [servers, disks, power, media, snapshots, rescue]
 # SCP gives us the signed address for a single PUT when we ask to upload an ISO.
 api: https://www.servercontrolpanel.de

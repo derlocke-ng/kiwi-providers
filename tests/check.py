@@ -66,7 +66,7 @@ def manifest(folder):
     path = folder / "provider.yaml"
     need(path.is_file(), "missing provider.yaml")
     d = read(path)
-    keys = set("name title version kind status sign_in fields ids can api".split())
+    keys = set("name title version kind status sign_in fields ids iso can api".split())
     need(set(d) == keys, "missing or unknown fields " + ", ".join(sorted(set(d) ^ keys)))
     need(d["name"] == folder.name, "name must match the folder")
     need(text(d["title"]), "missing title")
@@ -87,6 +87,17 @@ def manifest(folder):
         need(text(d["ids"]) and re.compile(d["ids"]).groups == 0, "check ids")
     except re.error:
         need(False, "check ids")
+    iso = d["iso"]
+    if d["kind"] == "hosting":
+        need(isinstance(iso, dict) and set(iso) == {"way", "how", "cost"} and all(isinstance(v, str) for v in iso.values()), "check iso")
+        need(len(iso["way"]) <= 50 and (not iso["way"] or iso["way"].startswith("ISO ")), "iso: way is at most 50 characters and starts with ISO")
+        need(all(len(iso[k]) <= 140 and (not iso[k] or iso[k].endswith(".")) for k in ("how", "cost")) and iso["how"], "iso: how and cost are sentences")
+        need(iso["way"] or not iso["cost"], "iso: no way, no cost")
+        # Where it was read, and when: a company changes this without telling anybody.
+        above = path.read_text(encoding="utf-8").split("\niso: ")[0].rpartition("\n")[2]
+        need(re.fullmatch(r"# https://\S+.*, read \d{4}-\d\d-\d\d", above), "iso: name the page and the day above it")
+    else:
+        need(iso is None, "iso is for hosting")
     addresses = d["api"] if isinstance(d["api"], list) else [d["api"]]
     for address in addresses:
         need(text(address) and not re.search(r"\s", address), "check api")

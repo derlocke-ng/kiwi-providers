@@ -25,6 +25,23 @@ class TestCheck(unittest.TestCase):
             with self.subTest(folder=folder):
                 check.manifest(check.ROOT / folder)
 
+    def test_iso_of_a_hosting_provider(self):
+        hosting = self.manifest.replace("kind: machines", "kind: hosting")
+        source = "# https://example.org/iso, read 2026-12-29\n"
+        good = 'iso: {"way": "ISO by FTP", "how": "Upload it.", "cost": ""}'
+        for line in (source + good, source + 'iso: {"way": "", "how": "It takes no ISO.", "cost": ""}'):
+            self.yaml.write_text(hosting.replace("iso: null", line))
+            check.manifest(self.folder)
+        for line in ("iso: null", good, source + good.replace("by FTP", "by FTP" * 9), source + good.replace("ISO by", "Upload by"),
+                     source + good.replace("it.", "it"), source + good.replace("Upload it.", ""), source.replace(", read 2026-12-29", "") + good,
+                     source + good.replace("ISO by FTP", "").replace('"cost": ""', '"cost": "It costs extra."'), source + "\n" + good):
+            self.yaml.write_text(hosting.replace("iso: null", line))
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                check.manifest(self.folder)
+        self.yaml.write_text(self.manifest.replace("iso: null", source + good))
+        with self.assertRaises(ValueError):
+            check.manifest(self.folder)
+
     def test_fields_and_values(self):
         wrong = {"name": ["another", ""], "version": ["1.0", "latest"], "kind": ["cloud"], "title": ["", "false", "[]"],
                  "status": ["soon"], "sign_in": ["password", "code"], "fields": ["[]", "name", "[{}]"],

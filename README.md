@@ -2,7 +2,7 @@
 
 These are plug-ins for kiwi-server. Each folder is one place outside your network that Kiwi can work with: rented servers (`hosting`), storage for backups (`storage`), or virtual and real machines of your own (`machines`).
 
-kiwi-server ships with a copy of these plug-ins, taken at one reviewed commit for each of its releases. It never loads one from elsewhere. netcup is built into kiwi-server, which does not use the folder here.
+From the release after 2.450.0 on, kiwi-server ships with a copy of these plug-ins, taken at one reviewed commit for each release. It never loads one from elsewhere. netcup is built into kiwi-server, which does not use the folder here.
 
 *Untested* means: written from the provider's official API description, compared with it once more on 29 December 2026 and tested against a local stand-in, never against a real account. It stays until somebody ran the plug-in with an account. Do you have an account at one of them? Tell us in an issue what worked and what did not, without tokens or addresses.
 
@@ -20,7 +20,7 @@ Rent the server at netcup first. The plug-in cannot create it. It uses the [Serv
 ## Write a provider
 
 1. Copy [`_template/`](_template/) to a new folder. Use the folder name as `name` in `provider.yaml`. Set the title, version and kind. Choose `hosting`, `storage` or `machines`.
-2. Put a regular expression for the whole of a server ID under `ids`, so kiwi-server can tell an ID from a name or an address. List the API addresses under `api`. Use `[]` for a local provider. Keep one field per line. Write lists on one line. Use JSON for field records and lists of URLs.
+2. Put a regular expression for the whole of a server ID under `ids`, so kiwi-server can tell an ID from a name or an address. A `hosting` provider says under `iso` how an install medium of one's own gets there: `way` in at most 50 characters (empty: it takes none), `how` and `cost` in a sentence. The comment above it names the page and the day it was read. Others write `iso: null`. List the API addresses under `api`. Use `[]` for a local provider. Keep one field per line. Write lists on one line. Use JSON for field records and lists of URLs.
 3. Start with `sign_in` and `account`. For `keys`, declare each field's `key`, `title`, `secret` and `help`. Read the values from `args`. For `code`, leave `fields` empty.
 4. Pick one group below. Write each method and test it against a local stand-in. Add the group to `can` when it works. Mark a program `status: untested` until it ran against the real service. Keep a proposal at `status: planned` with `can: []` and no program.
 5. Run the check and tests from this folder. They use Python 3.11 to 3.14 and the standard library.
