@@ -2,7 +2,7 @@
 
 These are plug-ins for kiwi-server. Each folder is one place outside your network that Kiwi can work with: rented servers (`hosting`), storage for backups (`storage`), or virtual and real machines of your own (`machines`).
 
-**kiwi-server does not use this repository yet.** It has netcup built in today. The step that lets it load these folders comes next. From then on it ships with the plug-ins that were reviewed for its release and never loads one from elsewhere.
+kiwi-server ships with a copy of these plug-ins, taken at one reviewed commit for each of its releases. It never loads one from elsewhere. netcup is built into kiwi-server, which does not use the folder here.
 
 *Untested* means: written from the provider's official API description, compared with it once more on 29 December 2026 and tested against a local stand-in, never against a real account. It stays until somebody ran the plug-in with an account. Do you have an account at one of them? Tell us in an issue what worked and what did not, without tokens or addresses.
 
@@ -50,13 +50,13 @@ Read one JSON object from standard input. Each output line is a JSON object. Flu
 
 For netcup, call `sign_in` with empty arguments. Open `ok.show` and show the person `ok.code.user_code`. Pass the whole `ok.code` object back as `args.code` to `sign_in`. It contains a private device code for polling. Store the resulting `ok.token` in the fleet's secrets. Send it as `token` on later calls. The access token stays in the process.
 
-Keep passwords, tokens, signed URLs, headers and API replies out of progress and errors. Use standard input for credentials. Never read the environment. Only write in the working folder. kiwi-server owns the fleet, asks before erasing anything and protects servers that must stay untouched. Do only what it asks.
+Keep passwords, tokens, signed URLs, headers and API replies out of progress and errors. The one part of a reply that belongs in an error is the company's own sentence about a refusal: on one line, at most 200 characters, and left out when it holds a part of the login. Use standard input for credentials. Never read the environment. Only write in the working folder. kiwi-server owns the fleet, asks before erasing anything and protects servers that must stay untouched. Do only what it asks.
 
 ## Methods
 
 Use named arguments. A server ID is text. For example, `{"do":"state","args":{"id":"7"},"token":{}}` needs a login. With a valid token it can return `{"ok":"on"}`.
 
-- `servers` returns rows with `id`, `name`, `address` and `label`.
+- `servers` returns rows with `id`, `name`, `address` and `label`. `address` is empty while the server has none. These rows and the answer of `server` can also have `login`, the user name for SSH where it is not root, and `note`, a sentence for the person about this server.
 - `find` and `server` return `id`, `name`, `addresses`, `state`, `arch`, `memory_mb`, `disks` and the original record in `raw`. Each disk has a `name`, a `size_gb` and a `key` that kiwi-server can compare before erasing it.
 - `power` waits for the requested state. `upload` reads the file in pieces and checks the SHA-256 of the bytes sent.
 - `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`. A value that the provider's API does not name is `null`. Never order something without a price before the person has seen it at the provider.

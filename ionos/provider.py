@@ -21,6 +21,9 @@ PAGE = 100
 CHECK_ORDER = "Check the IONOS Cloud Console for an existing order under this name, its running state and its IP address."
 
 
+NO_CARD = "It has no network card yet. Add one in the IONOS Cloud Console."
+
+
 def has_address(addresses):
     for value in addresses:
         if isinstance(value, str):
@@ -93,6 +96,21 @@ def architecture(family):
     return None
 
 
+def sentence(raw, private):
+    """The company's own sentence about a refusal, as " It said: …": messages[].message. Nothing where it could hold a login."""
+    try:
+        said = json.loads(raw)
+        words = [m["message"] for m in said["messages"]]
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return ""
+    text = " ".join("".join(c if c.isprintable() else " " for c in " ".join(w for w in words if isinstance(w, str))).split())
+    if any(isinstance(p, str) and p and p in text for p in private) or re.search(r"(?i)authorization\s*:|\b(bearer|basic)\s+\S{12,}", text):
+        return ""
+    # (a long run of characters is what we sent, or a key: never a word of the reason)
+    text = re.sub(r"\S{49,}", "…", text)
+    return " It said: " + (text if len(text) <= 200 else text[:199] + "…") if text else ""
+
+
 class Ionos:
     def __init__(self, credentials, api=None):
         self.login = credentials
@@ -142,7 +160,7 @@ class Ionos:
             conn.request(method, "/cloudapi/v6" + path, data, headers)
             with conn.getresponse() as r:
                 # A truncated POST reply cannot confirm a refusal.
-                return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else b""
+                return r.status, r.headers, r.read() if r.status < 300 or method == "POST" else r.read(65536)
 
     def _call(self, method, path, body=None, *, order=None):
         for attempt in range(4):
@@ -156,7 +174,7 @@ class Ionos:
                     kind = "away"
                 if order and 400 <= status < 500 and status not in (408, 409, 425, 429):
                     self._forget(order)
-                raise Error(kind, "IONOS declined the request (HTTP %d)." % status)
+                raise Error(kind, "IONOS declined the request (HTTP %d).%s" % (status, sentence(raw, [self.auth.partition(" ")[2], *self.credentials.values()])))
             if method != "GET":
                 if status != 202:
                     raise Error("away", "IONOS did not confirm a queued request.")
@@ -230,15 +248,20 @@ class Ionos:
             for record in self._items("/datacenters/%s/servers" % place):
                 yield place + "/" + uuid(record["id"]), record["properties"]
 
+    def _cards(self, id):
+        """(the addresses, which are on the network cards and not in the server's record; what a person has to know of them)"""
+        cards = self._items(server_path(id) + "/nics")
+        return [ip for nic in cards for ip in nic["properties"].get("ips") or []], {} if cards else {"note": NO_CARD}
+
     def _addresses(self, id):
-        """The addresses are on the network cards, not in the server's record."""
-        return [ip for nic in self._items(server_path(id) + "/nics") for ip in nic["properties"].get("ips") or []]
+        return self._cards(id)[0]
 
     def servers(self):
         rows = []
         for sid, p in self._records():
-            address = next(iter(self._addresses(sid)), "")
-            rows.append({"id": sid, "name": p.get("name") or sid, "address": address,
+            addresses, note = self._cards(sid)
+            address = next(iter(addresses), "")
+            rows.append({"id": sid, "name": p.get("name") or sid, "address": address, **note,
                          "label": " · ".join(filter(None, (p.get("name"), address or sid)))})
         return rows
 
@@ -254,7 +277,8 @@ class Ionos:
         p = record["properties"]
         disks = [{"key": uuid(v["id"]), "name": v["properties"].get("name") or v["id"],
                   "size_gb": v["properties"]["size"]} for v in self._items(server_path(id) + "/volumes")]
-        return {"id": id.lower(), "name": p.get("name") or id, "addresses": self._addresses(id), "state": state_of(record),
+        addresses, note = self._cards(id)
+        return {"id": id.lower(), "name": p.get("name") or id, "addresses": addresses, **note, "state": state_of(record),
                 "memory_mb": p.get("ram"), "arch": architecture(p.get("cpuFamily")), "disks": disks, "raw": record}
 
     def find(self, word):

@@ -91,6 +91,16 @@ def sign(key_id, secret, region, service, headers, body, method="POST", path="/"
     return "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (key_id, scope, names, signature)
 
 
+def sentence(said, private):
+    """The company's own sentence about a refusal, as " It said: …". Nothing where it could hold a login."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in said).split())
+    if any(isinstance(p, str) and p and p in text for p in private) or re.search(r"(?i)authorization\s*:|\b(bearer|basic)\s+\S{12,}", text):
+        return ""
+    # (a long run of characters is what we sent, or a key: never a word of the reason)
+    text = re.sub(r"\S{49,}", "…", text)
+    return " It said: " + (text if len(text) <= 200 else text[:199] + "…") if text else ""
+
+
 class NoDTD(ET.TreeBuilder):
     def doctype(self, name, pubid, system):
         raise Error("away", "AWS returned an unexpected XML document type.")
@@ -250,10 +260,11 @@ class EC2:
         read = identity or action.startswith("Describe")
         for attempt in range(4):
             status, wait, data = self._post("sts" if identity else "ec2", body)
-            code = ""
+            code = said = ""
             if status != 200:
                 with contextlib.suppress(Error):
-                    code = parse(data).findtext(".//Error/Code") or ""
+                    refusal = parse(data)
+                    code, said = refusal.findtext(".//Error/Code") or "", refusal.findtext(".//Error/Message") or ""
             if read and (status == 429 or 500 <= status < 600 or code in THROTTLED) and attempt < 3:
                 self._pause(delay(wait, attempt))
                 continue
@@ -265,7 +276,7 @@ class EC2:
                 if (order and 400 <= status < 500 and status not in (408, 409, 425, 429)
                         and reason and reason not in THROTTLED and not reason.startswith(("Idempotent", "Idempotency"))):
                     self._forget(order)
-                raise Error(kind, "AWS declined the request (HTTP %d)." % status, code)
+                raise Error(kind, "AWS declined the request (HTTP %d).%s" % (status, sentence(said, self.credentials.values())), code)
             root = parse(data)
             if root.tag != action + "Response":
                 raise Error("away", "Unexpected AWS response.")
