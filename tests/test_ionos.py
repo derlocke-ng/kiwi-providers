@@ -96,7 +96,7 @@ class TestIonos(Cloud, unittest.TestCase):
     inventory, rent, create = ("GET", SERVERS), ("POST", SERVERS), CREATE
     other_offer = OTHER
     sid, bad_ids = SID, (SERVER, "dc/" + SERVER, DC + "/id", SID.replace("a", "g"))
-    groups = {"servers", "power", "create"}
+    groups = {"servers", "power", "create", "reinstall"}
     before_delete = 3
 
     def setUp(self):

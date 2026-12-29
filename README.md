@@ -59,6 +59,7 @@ Use named arguments. A server ID is text. For example, `{"do":"state","args":{"i
 - `servers` returns rows with `id`, `name`, `address` and `label`. `address` is empty while the server has none. These rows and the answer of `server` can also have `login`, the user name for SSH where it is not root, and `note`, a sentence for the person about this server.
 - `find` and `server` return `id`, `name`, `addresses`, `state`, `arch`, `memory_mb`, `disks` and the original record in `raw`. Each disk has a `name`, a `size_gb` and a `key` that kiwi-server can compare before erasing it.
 - `power` waits for the requested state. `upload` reads the file in pieces and checks the SHA-256 of the bytes sent.
+- `reinstall` erases an existing server with a stock Linux system of the provider and gives it a start configuration. `start` has `cloud-init` (a script), `ignition` (the same for CoreOS) and `public` (the public SSH key in both). Take the form that the system reads. Check everything that can be checked first, and say "nothing was erased" in a refusal. Return when the new system runs. If something stays that costs money, name it.
 - `offers` returns rows with `id`, `title`, `price`, `memory_mb`, `disk_gb`, `arch` and `places`. A value that the provider's API does not name is `null`. Never order something without a price before the person has seen it at the provider.
 - `rescue_on` returns `active` and `password`, which kiwi-server shows to the person once. Where the company gives none, `password` is `null` and `note` says how to log in.
 - `create` names the ID of the new server in its first progress line where the provider gives it before the server runs. Treat the order as billable even if a later check fails. Success requires a running server with an IP address. A private IP counts. This check does not test reachability.
@@ -76,6 +77,7 @@ If a remembered name disappears, `create` stops. Check the provider console for 
 | media | `upload(key, file, sha256)`, `stored()`, `attach(id, key)`, `attached(id)`, `detach(id)`, `delete_media(key)` |
 | snapshots | `snapshots(id)`, `snapshot(id, name, description, online)`, `snapshot_problems(id, online)`, `revert(id, name)`, `delete_snapshot(id, name)` |
 | rescue | `rescue(id)`, `rescue_on(id)`, `rescue_off(id)` |
+| reinstall | `reinstall(id, start)` |
 | create | `offers()`, `create(name, offer, place, user_data, ssh_key)`, `delete(id)` |
 
 ## Licence

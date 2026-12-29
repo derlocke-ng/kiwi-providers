@@ -37,3 +37,7 @@ Termination targets one instance. The root volume may be deleted with it. For ea
 ## Signature tests
 
 [The AWS S3 worked examples](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html) give known Signature Version 4 values for GET Object (a byte range of `test.txt`) and PUT Object (`test$file.text`) on 24 May 2013. The tests check both signatures offline. The stand-in also checks signed POST bodies and session headers for [EC2 Query](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/Query-Requests.html) and STS.
+
+## Install on an existing server
+
+`reinstall` stops the instance, sets the user data, starts it and replaces its root volume by Fedora's CoreOS image for the region ([root volume](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/replace-root.html), [user data](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/user-data.html), read 2026-12-29). The image ID comes from [Fedora's stream file](https://builds.coreos.fedoraproject.org/streams/stable.json). The instance needs an Elastic IP address and the shutdown behavior Stop. The access key needs `ec2:CreateReplaceRootVolumeTask`, `ec2:DescribeReplaceRootVolumeTasks`, `ec2:DescribeInstanceAttribute` and `ec2:ModifyInstanceAttribute` too.

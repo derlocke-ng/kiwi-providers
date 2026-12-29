@@ -172,7 +172,7 @@ class TestAWS(Cloud, unittest.TestCase):
     before_delete = 1
     other_offer = "t3.large"
     sid, bad_ids = SID, ("i-1", "i-123456789", "i-gggggggg", "vol-abcdef12", SID + "0")
-    groups = {"servers", "power", "snapshots", "create"}
+    groups = {"servers", "power", "snapshots", "create", "reinstall"}
 
     def setUp(self):
         super().setUp()
@@ -387,7 +387,7 @@ class TestAWS(Cloud, unittest.TestCase):
     def test_no_metadata_or_unlisted_region(self):
         endpoints = check.manifest(self.program.parent)["api"]
         self.assertEqual(set(endpoints), {"https://%s.%s.amazonaws.com" % (service, region)
-                                          for region in provider.REGIONS for service in ("ec2", "sts")})
+                                          for region in provider.REGIONS for service in ("ec2", "sts")} | {"https://builds.coreos.fedoraproject.org"})
         with mock.patch.object(http.client, "HTTPConnection") as plain, mock.patch.object(http.client, "HTTPSConnection") as https:
             with self.assertRaises(provider.Error):
                 self.client(dict(LOGIN, region="169.254.169.254")).account()

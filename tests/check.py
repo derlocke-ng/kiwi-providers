@@ -25,6 +25,7 @@ GROUPS = {
     "snapshots": {"snapshots": ID, "snapshot": dict(NAMED, description="", online=True), "snapshot_problems": dict(ID, online=True),
                   "revert": NAMED, "delete_snapshot": NAMED},
     "rescue": {"rescue": ID, "rescue_on": ID, "rescue_off": ID},
+    "reinstall": {"reinstall": dict(ID, start={"cloud-init": "#!/bin/bash\n", "ignition": "{}", "public": "ssh-ed25519 AAAA"})},
     "create": {"offers": {}, "create": dict(name="example", offer="small", place="here", user_data="", ssh_key=""), "delete": ID},
 }
 KINDS = ("sign-in", "not-found", "busy", "refused", "away", "not-able")
