@@ -100,7 +100,7 @@ class TestContabo(HostingTools, unittest.TestCase):
                 assert params["standardImage"] == "true"
                 return 200, self.page([{"imageId": i, "name": n, "standardImage": True} for n, i in self.images], params, "data")
             if method == "PUT" and path == test_contabo.INSTANCE:
-                self.new_states = list(self.after)
+                self.states = list(self.after)
                 return 200, {"data": [{"instanceId": 7, "tenantId": "DE"}]}
             return super().reply(method, path, body, params)
 
